@@ -14,14 +14,15 @@ import {
 import remarkObsidian from './remarkObsidian';
 import { parseFrontmatter, resolveWikilink, FrontmatterValue } from '../../utils/markdown';
 import { getFileTypeMeta } from '../fileTypes';
-import type { ProjectFile, TodoItem } from '../../types';
+import type { ProjectFile } from '../../types';
+import { getFileItems, itemNounFor, parseItemHref } from '../../utils/fileItems';
 import { cn } from '../ui';
 
 export interface MarkdownViewProps {
   source: string;
   files: ProjectFile[];
   assets?: Record<string, string>;
-  /** Follows file://, task://, wikilink:, tag:, and external links. */
+  /** Follows file://, item:// (and older task://), wikilink:, tag:, and external links. */
   onOpenHref?: (href: string, newTab: boolean) => void;
   /** Clicking a task checkbox; receives the offset of its list item in `source`. */
   onToggleTask?: (offset: number) => void;
@@ -35,7 +36,7 @@ export interface MarkdownViewProps {
 // App-internal link schemes handled by the anchor override below. Everything
 // else passes through react-markdown's defaultUrlTransform, which neutralizes
 // javascript:/data:/vbscript: hrefs.
-const INTERNAL_LINK_PATTERN = /^(file|task|asset|wikilink|tag):/i;
+const INTERNAL_LINK_PATTERN = /^(file|item|task|asset|wikilink|tag):/i;
 const urlTransform = (url: string) => (INTERNAL_LINK_PATTERN.test(url) ? url : defaultUrlTransform(url));
 
 // rehype-raw lets inline HTML (e.g. <u>, <span style="color">) through;
@@ -55,7 +56,7 @@ const sanitizeSchema = {
   },
   protocols: {
     ...defaultSchema.protocols,
-    href: [...(defaultSchema.protocols?.href || []), 'file', 'task', 'asset', 'wikilink', 'tag'],
+    href: [...(defaultSchema.protocols?.href || []), 'file', 'item', 'task', 'asset', 'wikilink', 'tag'],
     src: [...(defaultSchema.protocols?.src || []), 'asset'],
   },
 };
@@ -266,12 +267,6 @@ const Properties: React.FC<{ data: Record<string, FrontmatterValue>; onTag: (tag
   );
 };
 
-const parseTaskHref = (url: string) => {
-  const rest = url.slice('task://'.length);
-  const slash = rest.indexOf('/');
-  return slash > 0 ? { fileId: rest.slice(0, slash), taskId: rest.slice(slash + 1) } : null;
-};
-
 /** Obsidian-style reading view for markdown. */
 const MarkdownView: React.FC<MarkdownViewProps> = ({
   source,
@@ -285,15 +280,7 @@ const MarkdownView: React.FC<MarkdownViewProps> = ({
 }) => {
   const { data, body, bodyOffset } = useMemo(() => parseFrontmatter(source), [source]);
   const fileIds = useMemo(() => new Set(files.map(f => f.id)), [files]);
-  const tasks = useMemo(() => {
-    const set = new Set<string>();
-    for (const f of files) {
-      if (f.type !== 'todo') continue;
-      const items = (f.content as { items?: TodoItem[] })?.items;
-      if (Array.isArray(items)) items.forEach(item => set.add(`${f.id}/${item.id}`));
-    }
-    return set;
-  }, [files]);
+  const filesById = useMemo(() => new Map(files.map(f => [f.id, f])), [files]);
 
   const open = (href: string, e?: React.MouseEvent) => {
     e?.preventDefault();
@@ -303,8 +290,8 @@ const MarkdownView: React.FC<MarkdownViewProps> = ({
   // Renderers stay referentially stable (React would otherwise remount every
   // custom block — e.g. re-run Mermaid — on each render); they read the
   // latest data through this ref instead.
-  const live = useRef({ files, fileIds, tasks, assets, bodyOffset, depth, onOpenHref, onToggleTask });
-  live.current = { files, fileIds, tasks, assets, bodyOffset, depth, onOpenHref, onToggleTask };
+  const live = useRef({ files, fileIds, filesById, assets, bodyOffset, depth, onOpenHref, onToggleTask });
+  live.current = { files, fileIds, filesById, assets, bodyOffset, depth, onOpenHref, onToggleTask };
 
   const components = useMemo<Components>(() => ({
     h1: ({ children }) => <h1 className="md-h1">{children}</h1>,
@@ -328,10 +315,12 @@ const MarkdownView: React.FC<MarkdownViewProps> = ({
           </a>
         );
       }
-      if (url.startsWith('task://')) {
-        const target = parseTaskHref(url);
-        const exists = target ? live.current.tasks.has(`${target.fileId}/${target.taskId}`) : false;
-        return <a href={url} onClick={e => open(url, e)} className={cn('md-task-link', !exists && 'is-unresolved')}>{children}</a>;
+      const itemTarget = parseItemHref(url);
+      if (itemTarget) {
+        const file = live.current.filesById.get(itemTarget.fileId);
+        const exists = Boolean(file && getFileItems(file).some(item => item.id === itemTarget.itemId));
+        const title = file ? `${itemNounFor(file.type)} in ${file.name}${exists ? '' : ' (deleted)'}` : 'Missing file';
+        return <a href={url} onClick={e => open(url, e)} title={title} className={cn('md-task-link', !exists && 'is-unresolved')}>{children}</a>;
       }
       if (url.startsWith('tag:')) return <a href={url} onClick={e => open(url, e)} className="md-tag-pill">{children}</a>;
       if (url.startsWith('asset://')) return <span className="text-accent">{children}</span>;

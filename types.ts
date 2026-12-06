@@ -41,6 +41,10 @@ export interface TodoItem {
   subTasks?: SubTask[];
   tags?: string[];
   estimateHours?: number;
+  /** Roadmap phase or milestone this task counts toward (an item of the project's roadmap). */
+  roadmapItemId?: string;
+  /** Bug (in the project's bug tracker) this task was created to fix. */
+  bugId?: string;
 }
 
 export interface TodoData {
@@ -60,6 +64,8 @@ export interface Bug {
   dueDate?: string;
   tags?: string[];
   reproducible?: boolean;
+  /** Task (in the project's task list) created to fix this bug. */
+  taskId?: string;
 }
 
 export interface KanbanData {
@@ -87,7 +93,8 @@ export interface RoadmapData {
 export interface GridColumn {
   id: string;
   name: string;
-  type: 'text' | 'number' | 'boolean';
+  /** 'link': a file://, item:// or web address. */
+  type: 'text' | 'number' | 'boolean' | 'link';
 }
 
 export interface GridRow {
@@ -147,9 +154,15 @@ export enum ViewState {
   PROJECT = 'PROJECT',
 }
 
-export interface TaskNavigationTarget {
+/** A request to show one place inside a file: an item (task, bug, event...) or a document line. */
+export interface ItemNavigationTarget {
   fileId: string;
-  taskId: string;
+  /** Item to reveal in a structured file. */
+  itemId?: string;
+  /** 0-based document line to reveal. */
+  line?: number;
+  /** Text to look for when a line can't be shown directly (reading view). */
+  text?: string;
   requestKey: number;
 }
 
@@ -164,11 +177,18 @@ export interface EditorProps {
   activeFileId?: string | null;
   onOpenFile?: (fileId: string) => void;
   onOpenTask?: (fileId: string, taskId: string) => void;
-  taskNavigationTarget?: TaskNavigationTarget | null;
-  onTaskNavigationHandled?: () => void;
-  /** Follows any link the app understands: file://, task://, wikilink:, tag:, http(s). */
+  /** Opens a file at one item (item:// links, search results, the outline). */
+  onOpenItem?: (fileId: string, itemId: string) => void;
+  /** Set when this editor should scroll to and highlight an item or line. */
+  navigationTarget?: ItemNavigationTarget | null;
+  onNavigationHandled?: () => void;
+  /** Follows any link the app understands: file://, item://, task://, wikilink:, tag:, http(s). */
   onOpenHref?: (href: string, newTab?: boolean) => void;
   projectFolders?: ProjectFolder[];
   /** Identifies this editor instance (its tab) when one file is open in two panes. */
   instanceId?: string;
+  /** Whether this editor's pane is the active one (keyboard shortcuts with nothing focused go there). */
+  isActive?: boolean;
+  /** Adds a task to the project's task list; returns its id. */
+  onCreateTask?: (task: Partial<TodoItem> & { text: string }) => string | null;
 }

@@ -66,6 +66,9 @@ const SearchPicker: React.FC<SearchPickerProps> = ({ anchor, items, placeholder 
       .map(r => ({ item: r.item, indexes: r.match.indexes.filter(i => i < r.item.label.length) }));
   }, [items, query]);
 
+  // Long lists (every item in a big project) only render the best matches.
+  const shown = filtered.length > 200 ? filtered.slice(0, 200) : filtered;
+
   if (!anchor) return null;
 
   const pick = (item: PickerItem | undefined) => {
@@ -87,9 +90,9 @@ const SearchPicker: React.FC<SearchPickerProps> = ({ anchor, items, placeholder 
           value={query}
           onChange={e => { setQuery(e.target.value); setSelected(0); }}
           onKeyDown={e => {
-            if (e.key === 'ArrowDown') { e.preventDefault(); setSelected(s => Math.min(s + 1, filtered.length - 1)); }
+            if (e.key === 'ArrowDown') { e.preventDefault(); setSelected(s => Math.min(s + 1, shown.length - 1)); }
             else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected(s => Math.max(s - 1, 0)); }
-            else if (e.key === 'Enter') { e.preventDefault(); pick(filtered[selected]?.item); }
+            else if (e.key === 'Enter') { e.preventDefault(); pick(shown[selected]?.item); }
             else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
           }}
           placeholder={placeholder}
@@ -98,9 +101,9 @@ const SearchPicker: React.FC<SearchPickerProps> = ({ anchor, items, placeholder 
         />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-1">
-        {filtered.length === 0 ? (
+        {shown.length === 0 ? (
           <p className="px-2 py-3 text-center text-xs text-faint">{emptyText}</p>
-        ) : filtered.map(({ item, indexes }, i) => {
+        ) : shown.map(({ item, indexes }, i) => {
           const Icon = item.icon;
           const set = new Set(indexes);
           return (

@@ -1,16 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, Filter, Flag, Pencil, Plus, RotateCcw, Save, Search, Trash2, Undo2, Redo2 } from 'lucide-react';
-import { EditorProps, RoadmapItem, RoadmapItemType, RoadmapStatus } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
-import { useUndoRedo } from '../hooks/useUndoRedo';
-import { confirmDialog } from '../stores/useUiStore';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Calendar, ChevronLeft, ChevronRight, Flag, Pencil, Plus, RotateCcw, Search, Trash2, Undo2, Redo2, CheckSquare, Square, ListPlus } from 'lucide-react';
+import { EditorProps, RoadmapItem, RoadmapItemType, RoadmapStatus, TodoItem } from '../types';
+import { useEditorDocument, ownsKeyEvent, isTypingTarget } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../hooks/useItemNavigation';
+import { confirmDialog, promptDialog } from '../stores/useUiStore';
+import LinkedText from './ui/LinkedText';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 const ROADMAP_STATUS_OPTIONS: RoadmapStatus[] = ['planned', 'in-progress', 'completed', 'delayed', 'dropped'];
 const ROADMAP_TYPE_OPTIONS: RoadmapItemType[] = ['phase', 'milestone'];
 const DAY_MS = 1000 * 60 * 60 * 24;
-
-type SaveStatus = 'saved' | 'saving' | 'unsaved';
 
 interface FormState {
   title: string;
@@ -147,14 +147,19 @@ const getDurationDays = (item: RoadmapItem) => {
   return Math.max(1, Math.round((end - start) / DAY_MS) + 1);
 };
 
-const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName }) => {
-  const initialItemsRef = useRef(normalizeItems(initialContent));
-  const [items, setItems] = useState<RoadmapItem[]>(initialItemsRef.current);
-  const undoRedo = useUndoRedo<RoadmapItem[]>(initialItemsRef.current);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
-  const lastSavedRef = useRef(JSON.stringify(initialItemsRef.current));
-  const latestItemsRef = useRef<RoadmapItem[]>(initialItemsRef.current);
-  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+const serializeRoadmap = (items: RoadmapItem[]) => ({ items });
+
+const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, instanceId, isActive, activeFileId, navigationTarget, onNavigationHandled, projectFiles = [], onOpenItem, onOpenHref, onCreateTask }) => {
+  const doc = useEditorDocument<RoadmapItem[]>(() => normalizeItems(initialContent), onSave, {
+    content: initialContent,
+    parse: normalizeItems,
+    serialize: serializeRoadmap,
+    instanceId,
+    isActive,
+    onExternalChange: next => setSelectedId(prev => (prev && next.some(item => item.id === prev) ? prev : next[0]?.id || null)),
+  });
+  const items = doc.data;
+  const setItems = doc.set;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'All' | RoadmapStatus>('All');
@@ -163,70 +168,53 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formData, setFormData] = useState<FormState>(defaultForm());
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => items[0]?.id ?? null);
   const [calendarMonthTs, setCalendarMonthTs] = useState(firstOfMonthTs(Date.now()));
 
-  const clearSaveStatusTimer = () => {
-    if (saveStatusTimerRef.current) {
-      clearTimeout(saveStatusTimerRef.current);
-      saveStatusTimerRef.current = null;
+  // Tasks in the project's task list that count toward each roadmap item.
+  const taskFile = projectFiles.find(f => f.type === 'todo');
+  const tasksByItem = useMemo(() => {
+    const map = new Map<string, TodoItem[]>();
+    const tasks: TodoItem[] = Array.isArray(taskFile?.content?.items) ? taskFile!.content.items : [];
+    for (const task of tasks) {
+      if (!task?.roadmapItemId) continue;
+      const list = map.get(task.roadmapItemId);
+      if (list) list.push(task);
+      else map.set(task.roadmapItemId, [task]);
     }
+    return map;
+  }, [taskFile]);
+
+  const addTaskFor = async (item: RoadmapItem) => {
+    if (!onCreateTask) return;
+    const text = (await promptDialog({ title: `New task for ${item.title}`, label: 'Task', placeholder: 'What needs doing?', confirmText: 'Add task' }))?.trim();
+    if (!text) return;
+    const taskId = onCreateTask({ text, roadmapItemId: item.id, ...(item.type === 'milestone' || item.endDate ? { dueDate: item.endDate } : {}) });
+    if (taskId) setSelectedId(item.id);
   };
 
-  const persistItems = (nextItems: RoadmapItem[]) => {
-    onSave({ items: nextItems });
-    lastSavedRef.current = JSON.stringify(nextItems);
-    latestItemsRef.current = nextItems;
-  };
-
-  const flushPendingSave = () => {
-    const nextItems = latestItemsRef.current;
-    if (JSON.stringify(nextItems) === lastSavedRef.current) return;
-    persistItems(nextItems);
-  };
-
-  useEffect(() => {
-    const normalized = normalizeItems(initialContent);
-    setItems(normalized);
-    undoRedo.reset(normalized);
-    lastSavedRef.current = JSON.stringify(normalized);
-    latestItemsRef.current = normalized;
-    clearSaveStatusTimer();
-    setSaveStatus('saved');
-    setSelectedId(prev => (prev && normalized.some(item => item.id === prev) ? prev : normalized[0]?.id || null));
-  }, [initialContent]);
-
-  useEffect(() => {
-    latestItemsRef.current = items;
-  }, [items]);
-
-  useEffect(() => {
-    const current = JSON.stringify(items);
-    if (current === lastSavedRef.current) return;
-    setSaveStatus('unsaved');
-    const timer = setTimeout(() => saveNow(), 1200);
-    return () => clearTimeout(timer);
-  }, [items]);
-
-  useEffect(() => {
-    return () => {
-      clearSaveStatusTimer();
-      flushPendingSave();
-    };
-  }, []);
+  // A followed link, search result, or outline click: select the item, show
+  // its month on the calendar, and highlight its row.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    const item = target.itemId ? doc.dataRef.current.find(i => i.id === target.itemId) : undefined;
+    if (!item) return;
+    setSearchQuery('');
+    setStatusFilter('All');
+    setTypeFilter('All');
+    setSelectedId(item.id);
+    setCalendarMonthTs(firstOfMonthTs(dateToTs(item.startDate)));
+    revealItemElement(instanceId, item.id);
+  });
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-        event.preventDefault();
-        saveNow();
-      }
+      if (!ownsKeyEvent(event, instanceId, isActive)) return;
       if (isModalOpen) {
         if (event.key === 'Escape') closeModal();
         return;
       }
       const target = event.target as HTMLElement | null;
-      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable || target.closest('[role="dialog"]'))) return;
+      if (isTypingTarget(target) || target?.closest?.('[role="dialog"]')) return;
       if (!event.ctrlKey && !event.metaKey && !event.altKey) {
         const selected = items.find(item => item.id === selectedId);
         const key = event.key.toLowerCase();
@@ -236,36 +224,10 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
         if (selected && (event.key === 'Delete' || event.key === 'Backspace')) { event.preventDefault(); void handleDelete(selected.id); return; }
         if (selected && event.key === 'Escape') { setSelectedId(null); return; }
       }
-      if ((event.ctrlKey || event.metaKey) && event.key === 'z' && !event.shiftKey) {
-        event.preventDefault();
-        const prev = undoRedo.undo();
-        if (prev !== undefined) setItems(prev);
-      }
-      if ((event.ctrlKey || event.metaKey) && (event.key === 'y' || (event.key === 'z' && event.shiftKey))) {
-        event.preventDefault();
-        const next = undoRedo.redo();
-        if (next !== undefined) setItems(next);
-      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [items, undoRedo, isModalOpen, selectedId]);
-
-  // Push to undo stack when items change
-  const lastUndoPushRef = useRef(JSON.stringify(items));
-  useEffect(() => {
-    const serialized = JSON.stringify(items);
-    if (serialized === lastUndoPushRef.current) return;
-    lastUndoPushRef.current = serialized;
-    undoRedo.pushState(items);
-  }, [items, undoRedo]);
-
-  const saveNow = () => {
-    clearSaveStatusTimer();
-    setSaveStatus('saving');
-    persistItems(latestItemsRef.current);
-    saveStatusTimerRef.current = setTimeout(() => setSaveStatus('saved'), 300);
-  };
+  }, [items, instanceId, isActive, isModalOpen, selectedId]);
 
   const openCreate = (type: RoadmapItemType = 'phase') => {
     setEditingId(null);
@@ -460,11 +422,34 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
     setTypeFilter('All');
   };
 
+  // The command palette and help dialog show these while this tab is active.
+  const selectedItem = items.find(item => item.id === selectedId);
+  useEditorCommands(instanceId, 'Roadmap', [
+    { id: 'roadmap:new-phase', label: 'New phase', hotkey: 'N', icon: Plus, run: () => openCreate('phase') },
+    { id: 'roadmap:new-milestone', label: 'New milestone', hotkey: 'M', icon: Flag, run: () => openCreate('milestone') },
+    ...(selectedItem ? [
+      { id: 'roadmap:edit', label: `Edit “${selectedItem.title}”`, hotkey: 'Enter', icon: Pencil, run: () => openEdit(selectedItem) },
+      ...(onCreateTask ? [{ id: 'roadmap:add-task', label: `Add a task to “${selectedItem.title}”`, icon: ListPlus, run: () => void addTaskFor(selectedItem) }] : []),
+      { id: 'roadmap:delete', label: `Delete “${selectedItem.title}”`, hotkey: 'Del', icon: Trash2, run: () => void handleDelete(selectedItem.id) },
+    ] : []),
+    { id: 'roadmap:today', label: 'Show this month', icon: Calendar, run: () => jumpToCurrentMonth() },
+    { id: 'roadmap:clear-filters', label: 'Clear filters and search', icon: RotateCcw, run: () => resetFilters() },
+    { id: 'roadmap:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'roadmap:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'N', desc: 'New phase' },
+    { keys: 'M', desc: 'New milestone' },
+    { keys: 'Enter', desc: 'Edit the selected item' },
+    { keys: 'Del', desc: 'Delete the selected item' },
+    { keys: 'Esc', desc: 'Clear the selection' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="h-full flex flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-bg px-3 [scrollbar-width:thin]">
-        <button onClick={() => { const prev = undoRedo.undo(); if (prev !== undefined) setItems(prev); }} disabled={!undoRedo.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
-        <button onClick={() => { const next = undoRedo.redo(); if (next !== undefined) setItems(next); }} disabled={!undoRedo.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        <button onClick={doc.undo} disabled={!doc.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
+        <button onClick={doc.redo} disabled={!doc.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
         <span className="mx-1 h-4 w-px shrink-0 bg-border" />
         <button onClick={() => openCreate('phase')} className="btn-tool" title="New phase (N)">
           <Plus className="w-3.5 h-3.5" /> Phase
@@ -513,7 +498,6 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
           </button>
         )}
         <span className="ml-auto shrink-0 pl-3" />
-        <SaveIndicator status={saveStatus} onSaveNow={saveNow} />
       </div>
 
       <div className="flex-1 min-h-0 overflow-auto p-3">
@@ -551,10 +535,13 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
                 const endDateText = item.type === 'milestone' ? item.startDate : item.endDate;
                 const duration = getDurationDays(item);
                 const shortDescription = (item.description || '').trim();
+                const linkedTasks = tasksByItem.get(item.id) || [];
+                const doneTasks = linkedTasks.filter(t => t.status === 'Done').length;
 
                 return (
                   <div
                     key={item.id}
+                    data-item-id={item.id}
                     className={`group relative rounded-lg border mb-2 ${isSelected ? 'bg-surface border-border-strong' : index % 2 === 0 ? 'bg-bg border-border' : 'bg-surface/60 border-border'}`}
                   >
                     <button
@@ -574,9 +561,46 @@ const RoadmapEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName
                       <div className="mt-1.5 flex items-center gap-2 text-[11px] text-faint">
                         <span className="inline-block w-2 h-2 rounded-full" style={{ backgroundColor: colors.solid }} />
                         <span className="truncate">{formatDisplayDate(item.startDate)} - {formatDisplayDate(endDateText)} • {duration} day{duration === 1 ? '' : 's'} • {item.progress}%</span>
+                        {linkedTasks.length > 0 && (
+                          <span className="ml-auto flex shrink-0 items-center gap-1" title={`${doneTasks} of ${linkedTasks.length} linked tasks done`}>
+                            <CheckSquare className="h-3 w-3" />{doneTasks}/{linkedTasks.length}
+                          </span>
+                        )}
                       </div>
-                      {shortDescription && <p className="mt-1 text-[11px] text-faint truncate">{shortDescription}</p>}
+                      {shortDescription && !isSelected && <p className="mt-1 text-[11px] text-faint truncate">{shortDescription}</p>}
                     </button>
+
+                    {isSelected && (shortDescription || linkedTasks.length > 0 || (onCreateTask && taskFile)) && (
+                      <div className="space-y-2 px-3 pb-2.5">
+                        {shortDescription && (
+                          <p className="text-[11px] text-muted"><LinkedText text={shortDescription} files={projectFiles} onOpenHref={onOpenHref} /></p>
+                        )}
+                        {linkedTasks.length > 0 && taskFile && (
+                          <ul className="space-y-0.5">
+                            {linkedTasks.slice(0, 8).map(task => (
+                              <li key={task.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenItem?.(taskFile.id, task.id)}
+                                  className="flex w-full items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] hover:bg-surface-hover"
+                                  title="Open in the task list"
+                                >
+                                  {task.status === 'Done' ? <CheckSquare className="h-3 w-3 shrink-0 text-success" /> : <Square className="h-3 w-3 shrink-0 text-faint" />}
+                                  <span className={`truncate ${task.status === 'Done' ? 'text-faint line-through' : 'text-content'}`}>{task.text}</span>
+                                  <span className="ml-auto shrink-0 text-faint">{task.status}</span>
+                                </button>
+                              </li>
+                            ))}
+                            {linkedTasks.length > 8 && <li className="px-1 text-[11px] text-faint">+{linkedTasks.length - 8} more</li>}
+                          </ul>
+                        )}
+                        {onCreateTask && taskFile && (
+                          <button type="button" onClick={() => void addTaskFor(item)} className="flex items-center gap-1 text-[11px] text-accent hover:underline">
+                            <ListPlus className="h-3 w-3" /> Add task
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     {isSelected && (
                       <div className="absolute right-2 top-2 z-20 flex items-center gap-0.5">

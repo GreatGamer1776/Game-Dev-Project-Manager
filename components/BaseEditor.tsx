@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Table2, Kanban, LayoutGrid, CalendarDays, Plus, Search, Filter, ArrowUpDown, SlidersHorizontal, Undo2, Redo2,
   MoreHorizontal, Trash2, Copy, Maximize2, X, Pencil, EyeOff, Eye, ArrowUp, ArrowDown, ChevronLeft, ChevronRight,
   ExternalLink, Type, Hash, ChevronsUpDown, Tags, Calendar, CheckSquare, Link2, FileSymlink, Palette, ArrowLeftToLine, ArrowRightToLine,
 } from 'lucide-react';
 import { EditorProps } from '../types';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { useEditorDocument } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../hooks/useItemNavigation';
 import { showMenu } from '../stores/useMenuStore';
 import { confirmDialog, promptDialog } from '../stores/useUiStore';
 import { uid } from '../utils/id';
@@ -17,8 +18,8 @@ import { getFileTypeMeta } from './fileTypes';
 import MarkdownView from './markdown/MarkdownView';
 import SearchPicker, { PickerItem } from './ui/SearchPicker';
 import Popover from './ui/Popover';
-import { Modal, Button, cn, SaveIndicator } from './ui';
-import type { SaveStatus } from './ui';
+import { Modal, Button, cn } from './ui';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 const VIEW_ICONS: Record<BaseViewType, React.ComponentType<{ className?: string }>> = {
   table: Table2, board: Kanban, gallery: LayoutGrid, calendar: CalendarDays,
@@ -27,7 +28,6 @@ const TYPE_ICONS: Record<BaseColumnType, React.ComponentType<{ className?: strin
   text: Type, number: Hash, select: ChevronsUpDown, multi_select: Tags, date: Calendar, checkbox: CheckSquare, url: Link2, file: FileSymlink,
 };
 const ROW_DRAG_MIME = 'application/x-gdpm-base-row';
-const SAVE_DEBOUNCE_MS = 300;
 
 const Chip: React.FC<{ label: string; color: string; onRemove?: () => void }> = ({ label, color, onRemove }) => (
   <span
@@ -182,70 +182,27 @@ const convertColumn = (data: BaseData, columnId: string, type: BaseColumnType): 
  * Notion / Obsidian Bases-style database: typed columns, and table, board,
  * gallery, and calendar views with per-view filters, sorts, and hidden columns.
  */
-const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], onOpenFile }) => {
-  const [data, setData] = useState<BaseData>(() => parseBase(initialContent));
-  const dataRef = useRef(data);
-  const history = useUndoRedo<BaseData>(data);
+const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], onOpenFile, instanceId, isActive, activeFileId, navigationTarget, onNavigationHandled }) => {
+  const doc = useEditorDocument<BaseData>(() => parseBase(initialContent), onSave, {
+    content: initialContent, parse: parseBase, instanceId, isActive,
+  });
+  const { data, dataRef, update } = doc;
   const [search, setSearch] = useState('');
   const [openRowId, setOpenRowId] = useState<string | null>(null);
+
+  // A followed link, search result, or outline click: open that row.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (!target.itemId || !dataRef.current.rows.some(r => r.id === target.itemId)) return;
+    setSearch('');
+    setOpenRowId(target.itemId);
+    revealItemElement(instanceId, target.itemId, 6);
+  });
   const [filePicker, setFilePicker] = useState<{ rowId: string; columnId: string; anchor: HTMLElement } | null>(null);
   const [panel, setPanel] = useState<{ kind: 'filter' | 'sort' | 'options'; anchor: HTMLElement } | null>(null);
   const [editingOptions, setEditingOptions] = useState<string | null>(null);
   const [month, setMonth] = useState(() => { const d = new Date(); return { y: d.getFullYear(), m: d.getMonth() }; });
   const [dragRow, setDragRow] = useState<string | null>(null);
   const [dropKey, setDropKey] = useState<string | null>(null);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
-
-  // --- State plumbing --------------------------------------------------------
-
-  const historyTimer = useRef<number | null>(null);
-  const saveTimer = useRef<number | null>(null);
-  const flushSave = useCallback(() => {
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = null;
-    onSave(dataRef.current);
-    setSaveStatus('saved');
-  }, [onSave]);
-
-  const commit = useCallback((next: BaseData, { batch = false } = {}) => {
-    dataRef.current = next;
-    setData(next);
-    if (historyTimer.current) window.clearTimeout(historyTimer.current);
-    // Typing is batched into one undo step.
-    historyTimer.current = window.setTimeout(() => history.pushState(dataRef.current), batch ? 500 : 0);
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(flushSave, SAVE_DEBOUNCE_MS);
-    setSaveStatus('unsaved');
-  }, [history, flushSave]);
-
-  const update = useCallback((fn: (d: BaseData) => BaseData, opts?: { batch?: boolean }) => commit(fn(dataRef.current), opts), [commit]);
-
-  const flushRef = useRef(flushSave);
-  flushRef.current = flushSave;
-  useEffect(() => () => {
-    if (saveTimer.current) flushRef.current();
-  }, []);
-
-  const restore = (next: BaseData | undefined) => {
-    if (!next) return;
-    dataRef.current = next;
-    setData(next);
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(flushSave, SAVE_DEBOUNCE_MS);
-    setSaveStatus('unsaved');
-  };
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); flushSave(); return; }
-      const target = e.target as HTMLElement;
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); restore(history.undo()); }
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); restore(history.redo()); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
 
   const view = data.views.find(v => v.id === data.activeViewId) || data.views[0];
   const fileName = useCallback((id: string) => projectFiles.find(f => f.id === id)?.name, [projectFiles]);
@@ -511,7 +468,7 @@ const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFile
         </thead>
         <tbody>
           {rows.map(row => (
-            <tr key={row.id} className="group hover:bg-surface/60" onContextMenu={e => { if ((e.target as HTMLElement).closest('input,textarea')) return; rowMenu(e, row); }}>
+            <tr key={row.id} data-item-id={row.id} className="group hover:bg-surface/60" onContextMenu={e => { if ((e.target as HTMLElement).closest('input,textarea')) return; rowMenu(e, row); }}>
               <td className="border-b border-border p-0 align-middle">
                 <button type="button" onClick={() => setOpenRowId(row.id)} className="flex h-8 w-8 items-center justify-center text-faint opacity-0 hover:text-content group-hover:opacity-100 focus:opacity-100" title="Open row" aria-label="Open row">
                   <Maximize2 className="h-3.5 w-3.5" />
@@ -590,6 +547,7 @@ const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFile
     return (
       <div
         key={row.id}
+        data-item-id={row.id}
         {...dragProps(row)}
         onClick={() => setOpenRowId(row.id)}
         onContextMenu={e => rowMenu(e, row)}
@@ -720,6 +678,7 @@ const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFile
                   {items.map(row => (
                     <button
                       key={row.id}
+                      data-item-id={row.id}
                       type="button"
                       {...dragProps(row)}
                       onClick={() => setOpenRowId(row.id)}
@@ -742,6 +701,21 @@ const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFile
   const optionsColumn = data.columns.find(c => c.id === editingOptions);
   const filterCount = view.filters?.length || 0;
   const sortCount = view.sorts?.length || 0;
+
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Base', [
+    { id: 'base:add-row', label: 'New row', icon: Plus, run: () => addRow({}, true) },
+    { id: 'base:clear-filters', label: 'Clear filters and search', icon: Filter, run: () => clearFilters() },
+    { id: 'base:view-table', label: 'Add table view', icon: Table2, run: () => addView('table') },
+    { id: 'base:view-board', label: 'Add board view', icon: Kanban, run: () => addView('board') },
+    { id: 'base:view-gallery', label: 'Add gallery view', icon: LayoutGrid, run: () => addView('gallery') },
+    { id: 'base:view-calendar', label: 'Add calendar view', icon: CalendarDays, run: () => addView('calendar') },
+    { id: 'base:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'base:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Right-click', desc: 'Row menu: open, duplicate, delete' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
 
   return (
     <div className="relative flex h-full flex-col bg-bg">
@@ -791,9 +765,8 @@ const BaseEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFile
           <button type="button" className="icon-btn" onClick={e => setPanel({ kind: 'options', anchor: e.currentTarget })} title="View options — grouping, hidden properties" aria-label="View options">
             <SlidersHorizontal className="h-4 w-4" />
           </button>
-          <button type="button" className="icon-btn" onClick={() => restore(history.undo())} disabled={!history.canUndo} title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="h-4 w-4" /></button>
-          <button type="button" className="icon-btn" onClick={() => restore(history.redo())} disabled={!history.canRedo} title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="h-4 w-4" /></button>
-          <SaveIndicator status={saveStatus} onSaveNow={flushSave} />
+          <button type="button" className="icon-btn" onClick={doc.undo} disabled={!doc.canUndo} title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="h-4 w-4" /></button>
+          <button type="button" className="icon-btn" onClick={doc.redo} disabled={!doc.canRedo} title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="h-4 w-4" /></button>
           <Button size="sm" icon={Plus} onClick={() => addRow({}, view.type !== 'table')} title="Add a row to this base">New</Button>
         </div>
       </div>

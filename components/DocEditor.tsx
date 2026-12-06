@@ -6,7 +6,9 @@ import {
 } from 'lucide-react';
 import { confirmDialog, toast, useUiStore } from '../stores/useUiStore';
 import { showMenu } from '../stores/useMenuStore';
-import { EditorProps, TodoItem } from '../types';
+import { EditorProps } from '../types';
+import { itemMarkdownLink, itemNounFor, parseItemHref, projectItems } from '../utils/fileItems';
+import { flashElement, useItemNavigation } from '../hooks/useItemNavigation';
 import { ASSET_LINK_DRAG_MIME, getAssetDisplayName, getAssetKindFromMime, getAssetMimeType, sanitizeAssetLabel } from '../services/assetUtils';
 import { REVEAL_HEADING_EVENT, RevealHeadingDetail, INSERT_TEXT_EVENT, InsertTextDetail } from '../utils/events';
 import { extractTags, resolveWikilink } from '../utils/markdown';
@@ -14,14 +16,17 @@ import { getFileTypeMeta } from './fileTypes';
 import MarkdownEditor, { MarkdownEditorHandle, MarkdownEditorContext } from './markdown/MarkdownEditor';
 import MarkdownView from './markdown/MarkdownView';
 import SearchPicker, { PickerItem } from './ui/SearchPicker';
-import { cn, SaveIndicator } from './ui';
+import { cn } from './ui';
+import { reportEditorSaveStatus } from '../stores/useEditorStatusStore';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
+import { EDITOR_INSTANCE_ATTR } from '../hooks/useEditorDocument';
 
 const FILE_LINK_DRAG_MIME = 'application/x-gdpm-file-id';
 const TASK_LINK_DRAG_MIME = 'application/x-gdpm-task-link';
 const AUTOSAVE_MS = 600;
 
 type ViewMode = 'edit' | 'split' | 'preview';
-type PickerKind = 'file' | 'task' | 'asset';
+type PickerKind = 'file' | 'item' | 'asset';
 
 const TEXT_COLORS: { name: string; value: string }[] = [
   { name: 'Red', value: '#ef4444' },
@@ -82,7 +87,10 @@ const DocEditor: React.FC<EditorProps> = ({
   instanceId,
   onOpenFile,
   onOpenTask,
+  onOpenItem,
   onOpenHref,
+  navigationTarget,
+  onNavigationHandled,
 }) => {
   const prefs = useUiStore(s => s.prefs);
   const setPref = useUiStore(s => s.setPref);
@@ -93,6 +101,11 @@ const DocEditor: React.FC<EditorProps> = ({
   const [previewSource, setPreviewSource] = useState(content);
   const [picker, setPicker] = useState<{ kind: PickerKind; anchor: HTMLElement } | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'unsaved'>('saved');
+  // The status bar shows one save indicator for every open editor.
+  useEffect(() => {
+    if (instanceId) reportEditorSaveStatus(instanceId, saveStatus);
+  }, [instanceId, saveStatus]);
+  useEffect(() => () => { if (instanceId) reportEditorSaveStatus(instanceId, null); }, [instanceId]);
 
   const editorRef = useRef<MarkdownEditorHandle>(null);
   const previewRef = useRef<HTMLDivElement>(null);
@@ -160,11 +173,8 @@ const DocEditor: React.FC<EditorProps> = ({
     return { id, data, mime, kind, displayName: getAssetDisplayName(assetNameMap[id] || id, id, kind) };
   }).sort((a, b) => a.displayName.localeCompare(b.displayName)), [assets, assetNameMap]);
 
-  const taskRecords = useMemo(() => projectFiles
-    .filter(f => f.type === 'todo')
-    .flatMap(f => ((f.content as { items?: TodoItem[] })?.items || [])
-      .filter(item => item?.id && typeof item.text === 'string')
-      .map(item => ({ fileId: f.id, taskId: item.id, name: item.text, fileName: f.name, status: item.status }))), [projectFiles]);
+  // Tasks, bugs, events, rows... anything an item:// link can point at.
+  const itemRecords = useMemo(() => projectItems(projectFiles), [projectFiles]);
 
   const templatesFolderId = useMemo(
     () => projectFolders.find(f => f.name.toLowerCase() === prefs.templatesFolder.toLowerCase())?.id,
@@ -191,11 +201,11 @@ const DocEditor: React.FC<EditorProps> = ({
       return;
     }
     if (href.startsWith('file://')) onOpenFile?.(href.slice('file://'.length));
-    else if (href.startsWith('task://')) {
-      const [fileId, taskId] = href.slice('task://'.length).split('/');
-      if (fileId && taskId) onOpenTask?.(fileId, taskId);
+    else if (parseItemHref(href)) {
+      const { fileId, itemId } = parseItemHref(href)!;
+      (onOpenItem ?? onOpenTask)?.(fileId, itemId);
     } else if (/^https?:\/\//.test(href)) window.open(href, '_blank', 'noopener,noreferrer');
-  }, [onOpenFile, onOpenHref, onOpenTask]);
+  }, [onOpenFile, onOpenHref, onOpenItem, onOpenTask]);
 
   const uploadFiles = useCallback(async (files: File[]) => {
     if (!onAddAsset) return null;
@@ -217,7 +227,7 @@ const DocEditor: React.FC<EditorProps> = ({
     if (task) {
       try {
         const parsed = JSON.parse(task) as { fileId?: string; taskId?: string; label?: string };
-        if (parsed.fileId && parsed.taskId) return `[${parsed.label || 'Task'}](task://${parsed.fileId}/${parsed.taskId})`;
+        if (parsed.fileId && parsed.taskId) return itemMarkdownLink(parsed.label || 'Task', parsed.fileId, parsed.taskId);
       } catch { /* fall through */ }
     }
     const asset = data.getData(ASSET_LINK_DRAG_MIME);
@@ -238,7 +248,7 @@ const DocEditor: React.FC<EditorProps> = ({
     }
     const uri = data.getData('text/uri-list');
     if (uri.startsWith('asset://') && assets[uri.slice(8).trim()]) return `![Asset](${uri.trim()})`;
-    if (uri.startsWith('task://')) return `[Task](${uri.trim()})`;
+    if (parseItemHref(uri.trim())) return `[${uri.startsWith('task://') ? 'Task' : 'Item'}](${uri.trim()})`;
     return null;
   }, [assets, linkTo, projectFiles]);
 
@@ -296,6 +306,28 @@ const DocEditor: React.FC<EditorProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFileId, instanceId, viewMode]);
 
+  // A search result: scroll to the line and select the match; in reading
+  // view, highlight the block that contains it.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (target.line === undefined && !target.text) return;
+    const lines = latestRef.current.split('\n');
+    const needle = target.text?.trim().toLowerCase() || '';
+    let line = target.line ?? -1;
+    if (needle && (line < 0 || !lines[line]?.toLowerCase().includes(needle))) {
+      line = lines.findIndex(l => l.toLowerCase().includes(needle));
+    }
+    if (line < 0) line = Math.max(0, target.line ?? 0);
+    window.setTimeout(() => {
+      if (viewMode !== 'preview') editorRef.current?.revealLine(line, needle || undefined);
+      const pane = previewRef.current;
+      if (pane && viewMode !== 'edit' && needle) {
+        const blocks = Array.from(pane.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6, p, li, td, th, pre, blockquote'));
+        const hit = blocks.find(el => el.textContent?.toLowerCase().includes(needle) && !el.querySelector('p, li'));
+        if (hit) flashElement(hit);
+      }
+    }, 30);
+  });
+
   // --- Toolbar actions -------------------------------------------------------
 
   const ensureEditing = () => {
@@ -342,8 +374,13 @@ const DocEditor: React.FC<EditorProps> = ({
         id: f.id, label: f.name, sub: getFileTypeMeta(f.type).label, icon: getFileTypeMeta(f.type).icon,
       }));
     }
-    if (picker.kind === 'task') {
-      return taskRecords.map(t => ({ id: `${t.fileId}/${t.taskId}`, label: t.name, sub: `${t.fileName} · ${t.status}`, icon: CheckSquare }));
+    if (picker.kind === 'item') {
+      return itemRecords.map(({ file, item }) => ({
+        id: `${file.id}/${item.id}`,
+        label: item.label,
+        sub: [file.name, item.group || itemNounFor(file.type)].join(' · '),
+        icon: getFileTypeMeta(file.type).icon,
+      }));
     }
     return assetRecords.map(a => ({
       id: a.id,
@@ -352,13 +389,16 @@ const DocEditor: React.FC<EditorProps> = ({
       thumb: a.kind === 'image' || a.kind === 'video' ? a.data : undefined,
       icon: a.kind === 'audio' ? Music : FolderOpen,
     }));
-  }, [picker, projectFiles, activeFileId, taskRecords, assetRecords]);
+  }, [picker, projectFiles, activeFileId, itemRecords, assetRecords]);
 
   const onPick = (item: PickerItem) => {
     if (!picker) return;
     ensureEditing();
     if (picker.kind === 'file') editorRef.current?.insert(linkTo(item.id));
-    else if (picker.kind === 'task') editorRef.current?.insert(`[${item.label}](task://${item.id})`);
+    else if (picker.kind === 'item') {
+      const slash = item.id.indexOf('/');
+      editorRef.current?.insert(itemMarkdownLink(item.label, item.id.slice(0, slash), item.id.slice(slash + 1)));
+    }
     else editorRef.current?.insert(`![${sanitizeAssetLabel(item.label, 'Asset')}](asset://${item.id})`, { block: true });
   };
 
@@ -401,6 +441,38 @@ const DocEditor: React.FC<EditorProps> = ({
 
   const editing = viewMode !== 'preview';
 
+  // The command palette and help dialog show these while this tab is active.
+  const pickerFromCommand = (kind: PickerKind, buttonTitle: string) => {
+    ensureEditing();
+    // The toolbar (the picker's anchor) is hidden in reading view; let it mount.
+    window.setTimeout(() => {
+      const root = instanceId ? document.querySelector(`[${EDITOR_INSTANCE_ATTR}="${CSS.escape(instanceId)}"]`) : null;
+      const anchor = root?.querySelector<HTMLElement>(`button[title^="${buttonTitle}"]`);
+      if (anchor) setPicker({ kind, anchor });
+    }, 50);
+  };
+  useEditorCommands(instanceId, 'Document', [
+    { id: 'doc:edit', label: 'Switch to editing', icon: PenLine, run: () => setViewMode('edit') },
+    { id: 'doc:split', label: 'Switch to split view', icon: Columns, run: () => setViewMode('split') },
+    { id: 'doc:read', label: 'Switch to reading view', icon: BookOpen, run: () => setViewMode('preview') },
+    { id: 'doc:link-file', label: 'Insert link to a file…', icon: LinkIcon, run: () => pickerFromCommand('file', 'Link to file') },
+    { id: 'doc:link-item', label: 'Insert link to a task, bug or other item…', icon: CheckSquare, run: () => pickerFromCommand('item', 'Link to a task') },
+    { id: 'doc:asset', label: 'Insert from asset library…', icon: FolderOpen, run: () => pickerFromCommand('asset', 'Insert from asset library') },
+  ], [
+    { keys: '[[', desc: 'Link to a file (type its name)' },
+    { keys: '/', desc: 'Insert a block: callout, table, code, math…' },
+    { keys: 'Ctrl + B', desc: 'Bold' },
+    { keys: 'Ctrl + I', desc: 'Italic' },
+    { keys: 'Ctrl + K', desc: 'Insert link' },
+    { keys: 'Ctrl + L', desc: 'Toggle task checkbox' },
+    { keys: 'Ctrl + Shift + H', desc: 'Highlight' },
+    { keys: 'Ctrl + Shift + X', desc: 'Strikethrough' },
+    { keys: 'Ctrl + E', desc: 'Inline code' },
+    { keys: 'Ctrl + F', desc: 'Find and replace' },
+    { keys: 'Ctrl + click', desc: 'Follow a link on the line being edited' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="flex h-full flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-border/70 bg-bg px-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -421,7 +493,7 @@ const DocEditor: React.FC<EditorProps> = ({
             <ToolbarButton icon={SquareCode} title="Insert block — callout, table, code, math… (or type /)" onClick={insertMenu} />
             <Divider />
             <ToolbarButton icon={LinkIcon} title="Link to file (or type [[)" onClick={openPicker('file')} active={picker?.kind === 'file'} disabled={projectFiles.length < 2} />
-            <ToolbarButton icon={CheckSquare} title="Link to task" onClick={openPicker('task')} active={picker?.kind === 'task'} disabled={taskRecords.length === 0} />
+            <ToolbarButton icon={CheckSquare} title="Link to a task, bug, event or other item" onClick={openPicker('item')} active={picker?.kind === 'item'} disabled={itemRecords.length === 0} />
             <ToolbarButton icon={FolderOpen} title="Insert from asset library" onClick={openPicker('asset')} active={picker?.kind === 'asset'} disabled={assetRecords.length === 0} />
             <ToolbarButton icon={ImagePlus} title="Upload image, video, or audio (or paste/drop it)" onClick={() => fileInputRef.current?.click()} disabled={!onAddAsset} />
             <input
@@ -444,7 +516,6 @@ const DocEditor: React.FC<EditorProps> = ({
         )}
 
         <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
-          <SaveIndicator status={saveStatus} onSaveNow={saveNow} />
           <div className="flex rounded-md border border-border bg-surface-raised p-0.5" role="radiogroup" aria-label="Document view">
             {([
               { id: 'edit', icon: PenLine, label: prefs.livePreview ? 'Editing (live preview)' : 'Editing (source mode)' },
@@ -515,7 +586,7 @@ const DocEditor: React.FC<EditorProps> = ({
       <SearchPicker
         anchor={picker?.anchor ?? null}
         items={pickerItems}
-        placeholder={picker?.kind === 'file' ? 'Link to file…' : picker?.kind === 'task' ? 'Link to task…' : 'Insert asset…'}
+        placeholder={picker?.kind === 'file' ? 'Link to file…' : picker?.kind === 'item' ? 'Link to item…' : 'Insert asset…'}
         onPick={onPick}
         onClose={() => setPicker(null)}
       />

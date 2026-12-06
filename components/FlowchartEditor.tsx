@@ -21,20 +21,49 @@ import ReactFlow, {
 import {
   Trash2, Square, Diamond, Database,
   ArrowRightLeft, Hexagon, StickyNote, PlayCircle, StopCircle,
-  Undo2, Redo2
+  Undo2, Redo2, Link2, Unlink, Pencil
 } from 'lucide-react';
 import { EditorProps } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
 import { promptDialog } from '../stores/useUiStore';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { showMenu } from '../stores/useMenuStore';
+import SearchPicker from './ui/SearchPicker';
+import { linkPickerItems } from './ui/linkTargets';
+import { describeHref } from './ui/LinkedText';
+import { useEditorDocument } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealFlowNode } from '../hooks/useItemNavigation';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 // --- CUSTOM NODE COMPONENTS ---
 
 // Inline label editing: double-click a node (or add a new one) and type in place.
-const EditCtx = React.createContext<{ editingId: string | null; finish: (id: string, label: string | null) => void }>({ editingId: null, finish: () => {} });
+// A node can link to a file or item (data.href); its badge follows the link.
+interface EditContext {
+  editingId: string | null;
+  finish: (id: string, label: string | null) => void;
+  openHref?: (href: string, newTab?: boolean) => void;
+  describe: (href: string) => { exists: boolean; title: string };
+}
+const EditCtx = React.createContext<EditContext>({ editingId: null, finish: () => {}, describe: href => ({ exists: true, title: href }) });
 
-const NodeLabel: React.FC<{ id: string; label: string }> = ({ id, label }) => {
+const NodeLink: React.FC<{ href: string }> = ({ href }) => {
+  const { openHref, describe } = React.useContext(EditCtx);
+  const { exists, title } = describe(href);
+  return (
+    <button
+      type="button"
+      onClick={e => { e.stopPropagation(); openHref?.(href, e.ctrlKey || e.metaKey); }}
+      onDoubleClick={e => e.stopPropagation()}
+      title={title}
+      aria-label={title}
+      className={`nodrag nopan ml-1 inline-flex align-middle rounded p-0.5 hover:bg-surface-hover ${exists ? 'text-accent' : 'text-faint line-through'}`}
+    >
+      <Link2 className="h-3 w-3" />
+    </button>
+  );
+};
+
+const NodeLabel: React.FC<{ id: string; label: string; href?: string }> = ({ id, label, href }) => {
   const { editingId, finish } = React.useContext(EditCtx);
   const [draft, setDraft] = useState(label);
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -46,7 +75,7 @@ const NodeLabel: React.FC<{ id: string; label: string }> = ({ id, label }) => {
     const t = window.setTimeout(() => { ref.current?.focus(); ref.current?.select(); }, 60);
     return () => window.clearTimeout(t);
   }, [editing]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!editing) return <>{label}</>;
+  if (!editing) return <>{label}{typeof href === 'string' && href && <NodeLink href={href} />}</>;
   return (
     <textarea
       ref={ref}
@@ -77,7 +106,7 @@ const AnyHandle: React.FC<React.ComponentProps<typeof Handle>> = (props) => (
 // 1. Terminal Node (Start/End)
 const TerminalNode = ({ id, data, selected }: NodeProps) => (
   <div className={`px-6 py-3 rounded-full flex items-center justify-center min-w-[120px] bg-surface border-2 transition-colors ${selected ? 'border-accent' : 'border-border-strong'}`}>
-    <div className="text-center text-xs text-content font-medium"><NodeLabel id={id} label={data.label} /></div>
+    <div className="text-center text-xs text-content font-medium"><NodeLabel id={id} label={data.label} href={data.href} /></div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} -mt-[2px]`} />
     <AnyHandle type="source" position={Position.Bottom} id="bottom" className={`${HandleStyle} -mb-[2px]`} />
     <AnyHandle type="source" position={Position.Right} id="right" className={`${HandleStyle} -mr-[2px]`} />
@@ -88,7 +117,7 @@ const TerminalNode = ({ id, data, selected }: NodeProps) => (
 // 2. Process Node (Action)
 const ProcessNode = ({ id, data, selected }: NodeProps) => (
   <div className={`px-4 py-4 rounded-lg flex items-center justify-center min-w-[140px] bg-surface border-2 transition-colors ${selected ? 'border-accent' : 'border-border-strong'}`}>
-    <div className="text-center text-xs text-content font-medium"><NodeLabel id={id} label={data.label} /></div>
+    <div className="text-center text-xs text-content font-medium"><NodeLabel id={id} label={data.label} href={data.href} /></div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} -mt-[2px]`} />
     <AnyHandle type="source" position={Position.Bottom} id="bottom" className={`${HandleStyle} -mb-[2px]`} />
     <AnyHandle type="source" position={Position.Right} id="right" className={`${HandleStyle} -mr-[2px]`} />
@@ -102,7 +131,7 @@ const DecisionNode = ({ id, data, selected }: NodeProps) => (
   <div className="w-28 h-28 relative flex items-center justify-center">
     <div className={`absolute inset-0 transform rotate-45 bg-surface border-2 transition-colors ${selected ? 'border-accent' : 'border-border-strong'}`}></div>
     <div className="relative z-10 p-2 text-[11px] text-content font-medium text-center leading-tight max-w-[70%]">
-      <NodeLabel id={id} label={data.label} />
+      <NodeLabel id={id} label={data.label} href={data.href} />
     </div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} -mt-1`} />
     <AnyHandle type="source" position={Position.Bottom} id="bottom" className={`${HandleStyle} -mb-1`} />
@@ -118,7 +147,7 @@ const InputOutputNode = ({ id, data, selected }: NodeProps) => (
         className={`px-6 py-3 min-w-[140px] transform -skew-x-12 bg-surface border-2 transition-colors flex items-center justify-center ${selected ? 'border-accent' : 'border-border-strong'}`}
     >
         <div className="transform skew-x-12 text-center text-xs text-content font-medium">
-            <NodeLabel id={id} label={data.label} />
+            <NodeLabel id={id} label={data.label} href={data.href} />
         </div>
     </div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} top-0`} />
@@ -132,7 +161,7 @@ const InputOutputNode = ({ id, data, selected }: NodeProps) => (
 const DatabaseNode = ({ id, data, selected }: NodeProps) => (
   <div className={`w-24 h-24 relative flex flex-col items-center justify-center bg-surface border-x-2 border-border-strong ${selected ? 'ring-2 ring-accent border-accent' : ''}`}>
     <div className="absolute top-0 w-full h-6 bg-surface-raised border-2 border-border-strong rounded-[50%] -mt-3 z-10"></div>
-    <div className="text-[11px] text-content text-center px-1 z-0 mt-2 font-mono"><NodeLabel id={id} label={data.label} /></div>
+    <div className="text-[11px] text-content text-center px-1 z-0 mt-2 font-mono"><NodeLabel id={id} label={data.label} href={data.href} /></div>
     <div className="absolute bottom-0 w-full h-6 bg-surface border-b-2 border-x-2 border-border-strong rounded-[50%] -mb-3 z-0"></div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} -mt-3`} />
     <AnyHandle type="source" position={Position.Bottom} id="bottom" className={`${HandleStyle} -mb-3`} />
@@ -149,7 +178,7 @@ const EventNode = ({ id, data, selected }: NodeProps) => (
         style={{ clipPath: 'polygon(15% 0%, 85% 0%, 100% 50%, 85% 100%, 15% 100%, 0% 50%)' }}
     ></div>
     <div className="relative z-10 text-[11px] font-medium text-content text-center px-6">
-      <NodeLabel id={id} label={data.label} />
+      <NodeLabel id={id} label={data.label} href={data.href} />
     </div>
     <AnyHandle type="source" position={Position.Top} id="top" className={`${HandleStyle} -mt-[2px]`} />
     <AnyHandle type="source" position={Position.Bottom} id="bottom" className={`${HandleStyle} -mb-[2px]`} />
@@ -162,107 +191,80 @@ const EventNode = ({ id, data, selected }: NodeProps) => (
 const NoteNode = ({ id, data, selected }: NodeProps) => (
   <div className={`w-40 min-h-[80px] bg-warning/10 border-l-2 border-warning/60 rounded-md p-2 flex flex-col relative ${selected ? 'ring-1 ring-accent' : ''}`}>
     <div className="field-label mb-1">Note</div>
-    <div className="text-xs text-content text-left whitespace-pre-wrap"><NodeLabel id={id} label={data.label} /></div>
+    <div className="text-xs text-content text-left whitespace-pre-wrap"><NodeLabel id={id} label={data.label} href={data.href} /></div>
     <AnyHandle type="source" position={Position.Left} id="left" className="w-2 h-2 !bg-faint opacity-0 hover:opacity-100" />
   </div>
 );
 
 // --- EDITOR COMPONENT ---
 
-const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave, fileName }) => {
-  const initialNodes = initialContent?.nodes || [];
-  const initialEdges = initialContent?.edges || [];
+type Graph = { nodes: Node[]; edges: Edge[] };
 
-  const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
-  const { deleteElements, screenToFlowPosition } = useReactFlow();
+const parseGraph = (raw: unknown): Graph => {
+  const content = raw as { nodes?: unknown; edges?: unknown } | null;
+  return {
+    nodes: Array.isArray(content?.nodes) ? content.nodes as Node[] : [],
+    edges: Array.isArray(content?.edges) ? content.edges as Edge[] : [],
+  };
+};
+
+// React Flow decorates nodes with view state (selection, drag, measured
+// size); only the drawing itself is stored and undone.
+const storedNode = (node: Node): Node => {
+  const { selected: _s, dragging: _d, width: _w, height: _h, positionAbsolute: _p, resizing: _r, ...rest } = node as Node & { resizing?: boolean };
+  return rest as Node;
+};
+const storedEdge = (edge: Edge): Edge => {
+  const { selected: _s, ...rest } = edge;
+  return rest as Edge;
+};
+
+const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave, fileName, instanceId, isActive, activeFileId, navigationTarget, onNavigationHandled, projectFiles = [], onOpenHref }) => {
+  const doc = useEditorDocument<Graph>(() => parseGraph(initialContent), onSave, {
+    content: initialContent, parse: parseGraph, instanceId, isActive,
+  });
+  const [nodes, setNodes, onNodesChange] = useNodesState(doc.data.nodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(doc.data.edges);
+  const { deleteElements, screenToFlowPosition, fitView } = useReactFlow();
+
+  // A followed link, search result, or outline click: select the node and
+  // bring it into view.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (!target.itemId || !doc.dataRef.current.nodes.some(n => n.id === target.itemId)) return;
+    revealFlowNode(
+      instanceId,
+      target.itemId,
+      id => setNodes(ns => ns.map(n => (n.selected === (n.id === id) ? n : { ...n, selected: n.id === id }))),
+      id => fitView({ nodes: [{ id }], padding: 0.6, maxZoom: 1.2, duration: 300 }),
+    );
+  });
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const undoRedo = useUndoRedo<{ nodes: Node[]; edges: Edge[] }>({ nodes: initialNodes, edges: initialEdges });
 
-  // Save State
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
-  const lastSavedData = useRef(JSON.stringify({ nodes: initialNodes, edges: initialEdges }));
-  const latestGraphRef = useRef<{ nodes: Node[]; edges: Edge[] }>({ nodes: initialNodes, edges: initialEdges });
-  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** JSON of the drawing both sides last agreed on. */
+  const graphJsonRef = useRef(JSON.stringify(doc.data));
 
-  const clearSaveStatusTimer = () => {
-    if (saveStatusTimerRef.current) {
-      clearTimeout(saveStatusTimerRef.current);
-      saveStatusTimerRef.current = null;
-    }
-  };
-
-  const persistGraph = (nextGraph: { nodes: Node[]; edges: Edge[] }) => {
-    onSave(nextGraph);
-    lastSavedData.current = JSON.stringify(nextGraph);
-    latestGraphRef.current = nextGraph;
-  };
-
-  const flushPendingSave = () => {
-    const nextGraph = latestGraphRef.current;
-    if (JSON.stringify(nextGraph) === lastSavedData.current) return;
-    persistGraph(nextGraph);
-  };
-
+  // Canvas edits → the document (saves and undo history).
   useEffect(() => {
-    latestGraphRef.current = { nodes, edges };
-  }, [nodes, edges]);
+    const next = { nodes: nodes.map(storedNode), edges: edges.map(storedEdge) };
+    const json = JSON.stringify(next);
+    if (json === graphJsonRef.current) return;
+    graphJsonRef.current = json;
+    // A drag in progress folds into one undo step.
+    doc.update(() => next, { batch: nodes.some(n => n.dragging) });
+  }, [nodes, edges]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Autosave Logic
+  // Undo, redo, or a change made elsewhere → the canvas, keeping the selection.
   useEffect(() => {
-    const currentData = JSON.stringify({ nodes, edges });
-    if (currentData === lastSavedData.current) return;
-
-    setSaveStatus('unsaved');
-    const timer = setTimeout(() => handleManualSave(), 800);
-    return () => clearTimeout(timer);
-  }, [nodes, edges]);
-
-  useEffect(() => {
-    return () => {
-      clearSaveStatusTimer();
-      flushPendingSave();
-    };
-  }, []);
-
-  // Push to undo stack when graph changes
-  const lastUndoPushRef = useRef(JSON.stringify({ nodes: initialNodes, edges: initialEdges }));
-  useEffect(() => {
-    const serialized = JSON.stringify({ nodes, edges });
-    if (serialized === lastUndoPushRef.current) return;
-    lastUndoPushRef.current = serialized;
-    undoRedo.pushState({ nodes, edges });
-  }, [nodes, edges, undoRedo]);
-
-  // Keyboard Shortcuts
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-        e.preventDefault();
-        handleManualSave();
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        const prev = undoRedo.undo();
-        if (prev !== undefined) { setNodes(prev.nodes); setEdges(prev.edges); lastUndoPushRef.current = JSON.stringify(prev); }
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
-        e.preventDefault();
-        const next = undoRedo.redo();
-        if (next !== undefined) { setNodes(next.nodes); setEdges(next.edges); lastUndoPushRef.current = JSON.stringify(next); }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [nodes, edges, undoRedo]);
-
-  const handleManualSave = () => {
-    clearSaveStatusTimer();
-    setSaveStatus('saving');
-    persistGraph(latestGraphRef.current);
-    saveStatusTimerRef.current = setTimeout(() => setSaveStatus('saved'), 500);
-  };
+    const json = JSON.stringify(doc.data);
+    if (json === graphJsonRef.current) return;
+    graphJsonRef.current = json;
+    setNodes(prev => {
+      const selected = new Set(prev.filter(n => n.selected).map(n => n.id));
+      return doc.data.nodes.map(n => (selected.has(n.id) ? { ...n, selected: true } : n));
+    });
+    setEdges(doc.data.edges);
+  }, [doc.data, setNodes, setEdges]);
 
   const nodeTypes = useMemo(() => ({
     terminal: TerminalNode,
@@ -274,21 +276,46 @@ const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave,
     note: NoteNode
   }), []);
 
-  React.useEffect(() => {
-    setNodes(initialNodes);
-    setEdges(initialEdges);
-    lastSavedData.current = JSON.stringify({ nodes: initialNodes, edges: initialEdges });
-    latestGraphRef.current = { nodes: initialNodes, edges: initialEdges };
-    clearSaveStatusTimer();
-    setSaveStatus('saved');
-  }, [initialNodes, initialEdges, setNodes, setEdges]);
-
   const finishEdit = useCallback((id: string, label: string | null) => {
     setEditingId(null);
     if (label === null) return;
     setNodes(nds => nds.map(n => (n.id === id ? { ...n, data: { ...n.data, label: label.trim() || n.data.label } } : n)));
   }, [setNodes]);
-  const editCtx = useMemo(() => ({ editingId, finish: finishEdit }), [editingId, finishEdit]);
+  const filesRef = useRef(projectFiles);
+  filesRef.current = projectFiles;
+  const describe = useCallback((href: string) => describeHref(href, filesRef.current), []);
+  const editCtx = useMemo<EditContext>(() => ({ editingId, finish: finishEdit, openHref: onOpenHref, describe }), [editingId, finishEdit, onOpenHref, describe]);
+
+  // Linking a node to a file or item.
+  const linkButtonRef = useRef<HTMLButtonElement>(null);
+  const [linkPicker, setLinkPicker] = useState<{ nodeId: string; anchor: HTMLElement } | null>(null);
+  const linkItems = useMemo(() => (linkPicker ? linkPickerItems(projectFiles, activeFileId) : []), [linkPicker, projectFiles, activeFileId]);
+  const setNodeLink = (nodeId: string, href: string | null) =>
+    setNodes(nds => nds.map(n => {
+      if (n.id !== nodeId) return n;
+      const { href: _old, ...data } = n.data || {};
+      return { ...n, data: href ? { ...data, href } : data };
+    }));
+  const openLinkPicker = (nodeId: string) => {
+    const anchor = linkButtonRef.current ?? wrapperRef.current;
+    if (anchor) setLinkPicker({ nodeId, anchor });
+  };
+  const selectedNodes = nodes.filter(n => n.selected);
+  const singleSelected = selectedNodes.length === 1 ? selectedNodes[0] : null;
+
+  const handleNodeContextMenu = (event: React.MouseEvent, node: Node) => {
+    const href = typeof node.data?.href === 'string' ? node.data.href : '';
+    showMenu(event, [
+      { label: 'Rename', icon: Pencil, onSelect: () => setEditingId(node.id) },
+      { label: href ? 'Change link…' : 'Link to file or item…', icon: Link2, onSelect: () => openLinkPicker(node.id) },
+      ...(href ? [
+        { label: 'Open link', icon: Link2, onSelect: () => onOpenHref?.(href) },
+        { label: 'Remove link', icon: Unlink, onSelect: () => setNodeLink(node.id, null) },
+      ] : []),
+      { kind: 'separator' as const },
+      { label: 'Delete', icon: Trash2, danger: true, onSelect: () => deleteElements({ nodes: [node] }) },
+    ]);
+  };
 
   // Connect Logic - Adds arrows by default
   const onConnect = useCallback(
@@ -382,11 +409,44 @@ const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave,
       </button>
   );
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Flowchart', [
+    { id: 'flow:add-process', label: 'Add process node', icon: Square, run: () => addNode('process', 'Action') },
+    { id: 'flow:add-decision', label: 'Add decision node', icon: Diamond, run: () => addNode('decision', 'Condition?') },
+    { id: 'flow:add-start', label: 'Add start node', icon: PlayCircle, run: () => addNode('terminal', 'Start') },
+    { id: 'flow:add-end', label: 'Add end node', icon: StopCircle, run: () => addNode('terminal', 'End') },
+    { id: 'flow:add-note', label: 'Add note', icon: StickyNote, run: () => addNode('note', 'Add comment...') },
+    ...(singleSelected ? [
+      { id: 'flow:rename', label: 'Rename selected node', icon: Pencil, run: () => setEditingId(singleSelected.id) },
+      { id: 'flow:link', label: 'Link selected node to a file or item…', icon: Link2, run: () => openLinkPicker(singleSelected.id) },
+    ] : []),
+    ...(selectedCount > 0 ? [{ id: 'flow:delete', label: 'Delete selection', hotkey: 'Del', icon: Trash2, run: () => handleDeleteSelected() }] : []),
+    { id: 'flow:fit', label: 'Zoom to fit', run: () => fitView({ padding: 0.3, maxZoom: 1, duration: 250 }) },
+    { id: 'flow:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'flow:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Del', desc: 'Delete the selected nodes and connections' },
+    { keys: 'Double-click', desc: 'Rename a node, or label a connection' },
+    { keys: 'Right-click', desc: 'Node menu: rename, link to a file or item, delete' },
+    { keys: 'Shift + drag', desc: 'Select several nodes' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="h-full w-full flex flex-col bg-bg">
       <div className="h-10 border-b border-border flex items-center gap-1 px-3 bg-bg z-10 shrink-0">
-        <button onClick={() => { const prev = undoRedo.undo(); if (prev !== undefined) { setNodes(prev.nodes); setEdges(prev.edges); lastUndoPushRef.current = JSON.stringify(prev); } }} disabled={!undoRedo.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
-        <button onClick={() => { const next = undoRedo.redo(); if (next !== undefined) { setNodes(next.nodes); setEdges(next.edges); lastUndoPushRef.current = JSON.stringify(next); } }} disabled={!undoRedo.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        <button onClick={doc.undo} disabled={!doc.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
+        <button onClick={doc.redo} disabled={!doc.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        {singleSelected && (
+          <button
+            ref={linkButtonRef}
+            onClick={() => openLinkPicker(singleSelected.id)}
+            className="ml-1 flex h-7 items-center gap-1.5 rounded-md px-2 text-[12px] text-muted transition-colors hover:bg-surface-hover hover:text-content"
+            title="Link this node to a file, task, bug or other item (right-click a node for more)"
+          >
+            <Link2 className="w-3.5 h-3.5" /> {singleSelected.data?.href ? 'Change link' : 'Link'}
+          </button>
+        )}
         {selectedCount > 0 && (
           <button
             onClick={handleDeleteSelected}
@@ -396,7 +456,6 @@ const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave,
             <Trash2 className="w-3.5 h-3.5" /> Delete {selectedCount} selected
           </button>
         )}
-        <SaveIndicator status={saveStatus} onSaveNow={handleManualSave} className="ml-auto" />
       </div>
 
       <div className="flex-1 flex overflow-hidden">
@@ -428,12 +487,13 @@ const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave,
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
             onNodeDoubleClick={handleNodeDoubleClick}
+            onNodeContextMenu={handleNodeContextMenu}
             onEdgeDoubleClick={handleEdgeDoubleClick}
             nodeTypes={nodeTypes}
             fitView
             fitViewOptions={{ maxZoom: 1, padding: 0.3 }}
             className="bg-surface"
-            deleteKeyCode={['Backspace', 'Delete']}
+            deleteKeyCode={isActive === false ? null : ['Backspace', 'Delete']}
             connectionMode={ConnectionMode.Loose}
             >
             <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#3f3f46" />
@@ -449,6 +509,14 @@ const FlowchartEditorContent: React.FC<EditorProps> = ({ initialContent, onSave,
             />
             </ReactFlow>
             </EditCtx.Provider>
+            <SearchPicker
+              anchor={linkPicker?.anchor ?? null}
+              items={linkItems}
+              placeholder="Link node to…"
+              emptyText="Nothing to link to."
+              onPick={item => { if (linkPicker) setNodeLink(linkPicker.nodeId, item.id); }}
+              onClose={() => setLinkPicker(null)}
+            />
          </div>
       </div>
     </div>

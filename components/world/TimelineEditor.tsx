@@ -8,21 +8,34 @@ import {
   compareEvents, dateKey, eraFor, formatDate, formatRange, parseTimeline, sortEras, yearPosition, yearSpan,
 } from '../../utils/timelineModel';
 import { useEditorDocument } from '../../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../../hooks/useItemNavigation';
 import { uid } from '../../utils/id';
 import { confirmDialog } from '../../stores/useUiStore';
 import MarkdownView from '../markdown/MarkdownView';
 import EntryPicker from './EntryPicker';
 import { ColorButton, ToolbarButton, ToolbarDivider, ViewToggle, insertAtCursor } from './shared';
-import { Button, Field, Input, Modal, SaveIndicator, Select, Textarea, cn } from '../ui';
+import { Button, Field, Input, Modal, Select, Textarea, cn } from '../ui';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../../stores/useEditorCommandStore';
 
 /** Timeline editor: world history on a fictional calendar, as a chronicle or as lanes. */
-const TimelineEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], activeFileId, onOpenHref, assets }) => {
-  const doc = useEditorDocument<TimelineData>(() => parseTimeline(initialContent), onSave);
+const TimelineEditor: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], activeFileId, onOpenHref, assets, instanceId, isActive, navigationTarget, onNavigationHandled }) => {
+  const doc = useEditorDocument<TimelineData>(() => parseTimeline(initialContent), onSave, {
+    content: initialContent, parse: parseTimeline, instanceId, isActive,
+  });
   const { data, update } = doc;
   const [editing, setEditing] = useState<{ event: TimelineEvent; isNew: boolean } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [laneFilter, setLaneFilter] = useState('');
   const [query, setQuery] = useState('');
+
+  // A followed link, search result, or outline click: clear filters that
+  // would hide the event, then highlight it.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (!target.itemId) return;
+    setLaneFilter('');
+    setQuery('');
+    revealItemElement(instanceId, target.itemId);
+  });
 
   const laneById = useMemo(() => new Map(data.lanes.map(l => [l.id, l])), [data.lanes]);
   const events = useMemo(() => {
@@ -62,6 +75,15 @@ const TimelineEditor: React.FC<EditorProps> = ({ initialContent, onSave, project
 
   const openHref = (href: string, newTab: boolean) => onOpenHref?.(href, newTab);
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Timeline', [
+    { id: 'timeline:new', label: 'Add event', icon: Plus, run: () => newEvent() },
+    { id: 'timeline:settings', label: 'Eras, lanes, and calendar…', icon: Settings2, run: () => setSettingsOpen(true) },
+    { id: 'timeline:clear-filters', label: 'Clear lane filter and search', icon: Search, run: () => { setLaneFilter(''); setQuery(''); } },
+    { id: 'timeline:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'timeline:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [...COMMON_EDITOR_SHORTCUTS]);
+
   return (
     <div className="flex h-full flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 px-2 [scrollbar-width:none]">
@@ -100,9 +122,6 @@ const TimelineEditor: React.FC<EditorProps> = ({ initialContent, onSave, project
         <ToolbarButton icon={Undo2} title="Undo (Ctrl+Z)" onClick={doc.undo} disabled={!doc.canUndo} />
         <ToolbarButton icon={Redo2} title="Redo (Ctrl+Y)" onClick={doc.redo} disabled={!doc.canRedo} />
         <ToolbarButton icon={Settings2} title="Eras, lanes, and calendar" onClick={() => setSettingsOpen(true)} />
-        <div className="ml-auto pl-2">
-          <SaveIndicator status={doc.saveStatus} onSaveNow={doc.flushSave} />
-        </div>
       </div>
 
       <div className="min-h-0 flex-1">
@@ -191,7 +210,7 @@ const Chronicle: React.FC<{
                 const lane = laneById.get(event.laneId);
                 const color = event.color || lane?.color || TIMELINE_COLORS[0];
                 return (
-                  <li key={event.id} className="relative pb-4 pl-5">
+                  <li key={event.id} data-item-id={event.id} className="relative pb-4 pl-5">
                     <span className="absolute -left-[5px] top-2 h-2.5 w-2.5 rounded-full ring-4 ring-bg" style={{ background: color }} />
                     <div className="absolute -left-[7.5rem] top-1 w-[6.75rem] text-right text-xs leading-5 text-muted sm:-left-36 sm:w-[8.25rem]">
                       {formatDate(event.start, data)}
@@ -358,6 +377,7 @@ const Lanes: React.FC<{
                   return (
                     <button
                       key={event.id}
+                      data-item-id={event.id}
                       type="button"
                       onClick={() => onEdit(event)}
                       title={label}

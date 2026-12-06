@@ -14,19 +14,25 @@ import {
   Trash2,
   Upload,
   Undo2,
-  Redo2
+  Redo2,
+  Link2,
+  X
 } from 'lucide-react';
-import { EditorProps } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
+import { EditorProps, ProjectFile } from '../types';
+import SearchPicker from './ui/SearchPicker';
+import { linkPickerItems } from './ui/linkTargets';
+import { describeHref } from './ui/LinkedText';
 import { showMenu } from '../stores/useMenuStore';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { useEditorDocument } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../hooks/useItemNavigation';
 import { confirmDialog, toast } from '../stores/useUiStore';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 interface GridColumn {
   id: string;
   name: string;
-  type: 'text' | 'number' | 'boolean';
+  type: 'text' | 'number' | 'boolean' | 'link';
 }
 
 interface GridRow {
@@ -40,7 +46,6 @@ interface GridData {
 }
 
 type SortDirection = 'asc' | 'desc' | null;
-type SaveStatus = 'saved' | 'saving' | 'unsaved';
 
 const ROW_HEIGHT = 50;
 const ROW_OVERSCAN = 10;
@@ -57,7 +62,7 @@ const normalizeInitialData = (content: any): GridData => {
     ? rawColumns.map((column: any, index: number) => ({
         id: typeof column?.id === 'string' ? column.id : `col_${index + 1}`,
         name: typeof column?.name === 'string' && column.name.trim() ? column.name : `Column ${index + 1}`,
-        type: column?.type === 'number' || column?.type === 'boolean' ? column.type : 'text'
+        type: column?.type === 'number' || column?.type === 'boolean' || column?.type === 'link' ? column.type : 'text'
       }))
     : defaultColumns;
 
@@ -193,81 +198,96 @@ const parseCsvToGrid = (text: string): GridData => {
   return { columns, rows };
 };
 
-const TYPE_LABEL: Record<GridColumn['type'], string> = { text: 'Text', number: 'Number', boolean: 'Checkbox' };
-const TYPE_ICON: Record<GridColumn['type'], React.ComponentType<{ className?: string }>> = { text: TypeIcon, number: Hash, boolean: ToggleLeft };
+const TYPE_LABEL: Record<GridColumn['type'], string> = { text: 'Text', number: 'Number', boolean: 'Checkbox', link: 'Link' };
+const TYPE_ICON: Record<GridColumn['type'], React.ComponentType<{ className?: string }>> = { text: TypeIcon, number: Hash, boolean: ToggleLeft, link: Link2 };
 
-const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName }) => {
-  const initialDataRef = useRef<GridData>(normalizeInitialData(initialContent));
-  const [columns, setColumns] = useState<GridColumn[]>(initialDataRef.current.columns);
-  const [rows, setRows] = useState<GridRow[]>(initialDataRef.current.rows);
-  const undoRedo = useUndoRedo<GridData>(initialDataRef.current);
+/**
+ * A link cell: shows what it points at (a file, a task or other item, a web
+ * page) and follows it on click. Empty, it offers the link picker;
+ * double-click edits the address as text (for web links).
+ */
+const LinkCell: React.FC<{
+  value: string;
+  files: ProjectFile[];
+  onChange: (value: string) => void;
+  onOpenHref?: (href: string, newTab?: boolean) => void;
+  onPick: (anchor: HTMLElement) => void;
+}> = ({ value, files, onChange, onOpenHref, onPick }) => {
+  const [editing, setEditing] = useState(false);
+  if (editing) {
+    return (
+      <input
+        autoFocus
+        defaultValue={value}
+        placeholder="https://… or pick a file"
+        onBlur={e => { onChange(e.target.value.trim()); setEditing(false); }}
+        onKeyDown={e => {
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          if (e.key === 'Escape') setEditing(false);
+        }}
+        className="w-full bg-surface border border-accent rounded px-2 py-1.5 text-sm text-content focus:outline-none"
+      />
+    );
+  }
+  if (!value) {
+    return (
+      <button
+        type="button"
+        onClick={e => onPick(e.currentTarget)}
+        onDoubleClick={() => setEditing(true)}
+        title="Link to a file or item — double-click to type a web address"
+        className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left text-xs text-faint hover:bg-surface-hover hover:text-content"
+      >
+        <Link2 className="h-3.5 w-3.5" /> Link…
+      </button>
+    );
+  }
+  const { exists, title, label } = describeHref(value, files);
+  return (
+    <div className="group/link flex items-center gap-1">
+      <button
+        type="button"
+        onClick={e => onOpenHref?.(value, e.ctrlKey || e.metaKey)}
+        onDoubleClick={() => setEditing(true)}
+        title={`${title} — double-click to edit`}
+        className={`min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm underline underline-offset-2 hover:bg-surface-hover ${exists ? 'text-accent' : 'text-faint line-through'}`}
+      >
+        {label}
+      </button>
+      <button type="button" onClick={e => onPick(e.currentTarget)} className="icon-btn h-6 w-6 opacity-0 group-hover/link:opacity-100" title="Change link" aria-label="Change link">
+        <Link2 className="h-3.5 w-3.5" />
+      </button>
+      <button type="button" onClick={() => onChange('')} className="icon-btn h-6 w-6 opacity-0 group-hover/link:opacity-100" title="Remove link" aria-label="Remove link">
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+};
+
+type Updater<V> = V | ((current: V) => V);
+const applyUpdater = <V,>(value: Updater<V>, current: V): V =>
+  (typeof value === 'function' ? (value as (c: V) => V)(current) : value);
+
+const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, instanceId, isActive, activeFileId, navigationTarget, onNavigationHandled, projectFiles = [], onOpenHref }) => {
+  const doc = useEditorDocument<GridData>(() => normalizeInitialData(initialContent), onSave, {
+    content: initialContent, parse: normalizeInitialData, instanceId, isActive,
+  });
+  const { columns, rows } = doc.data;
+  const setColumns = (next: Updater<GridColumn[]>, batch = false) =>
+    doc.update(grid => ({ ...grid, columns: applyUpdater(next, grid.columns) }), { batch });
+  const setRows = (next: Updater<GridRow[]>, batch = false) =>
+    doc.update(grid => ({ ...grid, rows: applyUpdater(next, grid.rows) }), { batch });
   const [searchQuery, setSearchQuery] = useState('');
+  const [linkPicker, setLinkPicker] = useState<{ rowId: string; column: GridColumn; anchor: HTMLElement } | null>(null);
+  const linkItems = useMemo(() => (linkPicker ? linkPickerItems(projectFiles, activeFileId) : []), [linkPicker, projectFiles, activeFileId]);
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
   const [sortColumnId, setSortColumnId] = useState<string | null>(null);
   const [sortDirection, setSortDirection] = useState<SortDirection>(null);
   const [focusColumnId, setFocusColumnId] = useState<string | null>(null);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
 
-  const lastSavedData = useRef(JSON.stringify(initialDataRef.current));
-  const latestGridRef = useRef<GridData>(initialDataRef.current);
-  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
-
-  const clearSaveStatusTimer = () => {
-    if (saveStatusTimerRef.current) {
-      clearTimeout(saveStatusTimerRef.current);
-      saveStatusTimerRef.current = null;
-    }
-  };
-
-  const persistGrid = (nextGrid: GridData) => {
-    onSave(nextGrid);
-    lastSavedData.current = JSON.stringify(nextGrid);
-    latestGridRef.current = nextGrid;
-  };
-
-  const flushPendingSave = () => {
-    const nextGrid = latestGridRef.current;
-    if (JSON.stringify(nextGrid) === lastSavedData.current) return;
-    persistGrid(nextGrid);
-  };
-
-  useEffect(() => {
-    const normalized = normalizeInitialData(initialContent);
-    setColumns(normalized.columns);
-    setRows(normalized.rows);
-    undoRedo.reset(normalized);
-    setSearchQuery('');
-    setSelectedRowIds(new Set());
-    setSortColumnId(null);
-    setSortDirection(null);
-    lastSavedData.current = JSON.stringify(normalized);
-    latestGridRef.current = normalized;
-    clearSaveStatusTimer();
-    setSaveStatus('saved');
-  }, [initialContent]);
-
-  useEffect(() => {
-    latestGridRef.current = { columns, rows };
-  }, [columns, rows]);
-
-  useEffect(() => {
-    const currentData = JSON.stringify({ columns, rows });
-    if (currentData === lastSavedData.current) return;
-
-    setSaveStatus('unsaved');
-    const timer = setTimeout(() => handleManualSave(), 1200);
-    return () => clearTimeout(timer);
-  }, [columns, rows]);
-
-  useEffect(() => {
-    return () => {
-      clearSaveStatusTimer();
-      flushPendingSave();
-    };
-  }, []);
 
   useEffect(() => {
     const updateViewportHeight = () => {
@@ -288,36 +308,6 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
       return next;
     });
   }, [rows]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        handleManualSave();
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        const prev = undoRedo.undo();
-        if (prev !== undefined) { setColumns(prev.columns); setRows(prev.rows); }
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
-        e.preventDefault();
-        const next = undoRedo.redo();
-        if (next !== undefined) { setColumns(next.columns); setRows(next.rows); }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [columns, rows, undoRedo]);
-
-  // Push to undo stack when data changes
-  const lastUndoPushRef = useRef(JSON.stringify({ columns, rows }));
-  useEffect(() => {
-    const serialized = JSON.stringify({ columns, rows });
-    if (serialized === lastUndoPushRef.current) return;
-    lastUndoPushRef.current = serialized;
-    undoRedo.pushState({ columns, rows });
-  }, [columns, rows, undoRedo]);
 
   const filteredRows = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -341,6 +331,27 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
     return sorted;
   }, [columns, filteredRows, sortColumnId, sortDirection]);
 
+  // A followed link, search result, or outline click: clear the search,
+  // scroll the (virtualized) table to the row, and highlight it.
+  const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (!target.itemId || !doc.dataRef.current.rows.some(r => r.id === target.itemId)) return;
+    setSearchQuery('');
+    setPendingRevealId(target.itemId);
+  });
+  useEffect(() => {
+    if (!pendingRevealId) return;
+    setPendingRevealId(null);
+    const index = displayedRows.findIndex(r => r.id === pendingRevealId);
+    const el = tableScrollRef.current;
+    if (index < 0 || !el) return;
+    const top = Math.max(0, index * ROW_HEIGHT - el.clientHeight / 2);
+    el.scrollTop = top;
+    setScrollTop(top);
+    revealItemElement(instanceId, pendingRevealId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingRevealId]);
+
   const totalRows = displayedRows.length;
   const visibleRowCount = Math.ceil(viewportHeight / ROW_HEIGHT) + ROW_OVERSCAN * 2;
   const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - ROW_OVERSCAN);
@@ -349,13 +360,6 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
   const topSpacerHeight = startIndex * ROW_HEIGHT;
   const bottomSpacerHeight = Math.max(0, (totalRows - endIndex) * ROW_HEIGHT);
   const allVisibleSelected = displayedRows.length > 0 && displayedRows.every(row => selectedRowIds.has(row.id));
-
-  const handleManualSave = () => {
-    clearSaveStatusTimer();
-    setSaveStatus('saving');
-    persistGrid(latestGridRef.current);
-    saveStatusTimerRef.current = setTimeout(() => setSaveStatus('saved'), 300);
-  };
 
   /** Adds a column with a placeholder name and puts the cursor in its name so it can be typed over. */
   const addColumn = (type: GridColumn['type'] = 'text') => {
@@ -382,11 +386,11 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
   };
 
   const updateCell = (rowId: string, column: GridColumn, value: unknown) => {
-    setRows(prev => prev.map(row => (row.id === rowId ? { ...row, [column.id]: castForColumnType(value, column.type) } : row)));
+    setRows(prev => prev.map(row => (row.id === rowId ? { ...row, [column.id]: castForColumnType(value, column.type) } : row)), true);
   };
 
   const updateColumnName = (columnId: string, name: string) => {
-    setColumns(prev => prev.map(column => (column.id === columnId ? { ...column, name } : column)));
+    setColumns(prev => prev.map(column => (column.id === columnId ? { ...column, name } : column)), true);
   };
 
   const updateColumnType = (columnId: string, type: GridColumn['type']) => {
@@ -545,11 +549,27 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
     return sortDirection === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />;
   };
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Data grid', [
+    { id: 'grid:add-row', label: 'Add row', icon: Plus, run: () => addRow() },
+    { id: 'grid:add-column', label: 'Add column', icon: Plus, run: () => addColumn('text') },
+    { id: 'grid:add-link-column', label: 'Add link column', icon: Link2, run: () => addColumn('link') },
+    ...(selectedRowIds.size > 0 ? [{ id: 'grid:delete-selected', label: `Delete ${selectedRowIds.size} selected row${selectedRowIds.size === 1 ? '' : 's'}`, icon: Trash2, run: () => void deleteSelectedRows() }] : []),
+    { id: 'grid:export', label: 'Export as CSV', icon: Download, run: () => exportCsv() },
+    { id: 'grid:import', label: 'Import CSV…', icon: Upload, run: () => importCsv() },
+    { id: 'grid:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'grid:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Tab', desc: 'Next cell' },
+    { keys: 'Double-click', desc: 'Edit a link cell as text (for web addresses)' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="h-full flex flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-bg px-3 [scrollbar-width:thin]">
-        <button onClick={() => { const prev = undoRedo.undo(); if (prev !== undefined) { setColumns(prev.columns); setRows(prev.rows); } }} disabled={!undoRedo.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
-        <button onClick={() => { const next = undoRedo.redo(); if (next !== undefined) { setColumns(next.columns); setRows(next.rows); } }} disabled={!undoRedo.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        <button onClick={doc.undo} disabled={!doc.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
+        <button onClick={doc.redo} disabled={!doc.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
         <span className="mx-1 h-4 w-px shrink-0 bg-border" />
         <button onClick={addRow} className="btn-tool">
           <Plus className="w-3.5 h-3.5" /> Row
@@ -578,7 +598,6 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
         </span>
         <button onClick={importCsv} className="icon-btn shrink-0" title="Import CSV" aria-label="Import CSV"><Upload className="w-4 h-4" /></button>
         <button onClick={exportCsv} className="icon-btn shrink-0" title="Export CSV" aria-label="Export CSV"><Download className="w-4 h-4" /></button>
-        <SaveIndicator status={saveStatus} onSaveNow={handleManualSave} />
       </div>
 
       <div
@@ -615,7 +634,7 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
                           type="button"
                           title={`${TYPE_LABEL[column.type]} column — click to change type`}
                           aria-label={`Change type of ${column.name}`}
-                          onClick={(e) => showMenu(e, (['text', 'number', 'boolean'] as GridColumn['type'][]).map(t => ({
+                          onClick={(e) => showMenu(e, (['text', 'number', 'boolean', 'link'] as GridColumn['type'][]).map(t => ({
                             label: TYPE_LABEL[t], icon: TYPE_ICON[t], checked: column.type === t, onSelect: () => updateColumnType(column.id, t),
                           })), 'below')}
                           className="flex shrink-0 items-center rounded p-1 text-faint hover:bg-surface-hover hover:text-content"
@@ -663,7 +682,7 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
                 {visibleRows.map((row, idx) => {
                   const isSelected = selectedRowIds.has(row.id);
                   return (
-                    <tr key={row.id} data-row={row.id} className={`border-b border-border hover:bg-surface-hover/60 ${isSelected ? 'bg-accent/10' : 'bg-bg'}`}>
+                    <tr key={row.id} data-row={row.id} data-item-id={row.id} className={`border-b border-border hover:bg-surface-hover/60 ${isSelected ? 'bg-accent/10' : 'bg-bg'}`}>
                       <td className="px-2 py-2 align-middle" style={{ height: ROW_HEIGHT }}>
                         <button
                           type="button"
@@ -696,6 +715,14 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
                             >
                               {toBoolean(row[column.id]) ? 'True' : 'False'}
                             </button>
+                          ) : column.type === 'link' ? (
+                            <LinkCell
+                              value={String(row[column.id] ?? '')}
+                              files={projectFiles}
+                              onChange={value => updateCell(row.id, column, value)}
+                              onOpenHref={onOpenHref}
+                              onPick={anchor => setLinkPicker({ rowId: row.id, column, anchor })}
+                            />
                           ) : (
                             <input
                               type={column.type === 'number' ? 'number' : 'text'}
@@ -745,6 +772,14 @@ const DataGridEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNam
                 )}
               </tbody>
             </table>
+            <SearchPicker
+              anchor={linkPicker?.anchor ?? null}
+              items={linkItems}
+              placeholder="Link to…"
+              emptyText="Nothing to link to."
+              onPick={item => { if (linkPicker) updateCell(linkPicker.rowId, linkPicker.column, item.id); }}
+              onClose={() => setLinkPicker(null)}
+            />
           </div>
         </div>
       </div>

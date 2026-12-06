@@ -1,9 +1,11 @@
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import { Eraser, Pen, Highlighter, Trash2, Image as ImageIcon, X, Maximize2, Undo2, Redo2, Type as TypeIcon, Upload } from 'lucide-react';
 import { EditorProps } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
+import { ownsKeyEvent, isTypingTarget as isTyping } from '../hooks/useEditorDocument';
+import { reportEditorSaveStatus } from '../stores/useEditorStatusStore';
 import { confirmDialog } from '../stores/useUiStore';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 type ToolType = 'pen' | 'highlighter' | 'eraser' | 'text';
 type MediaType = 'image' | 'video' | 'audio';
@@ -170,7 +172,7 @@ const detectMediaTypeFromFile = (file: File): MediaType | null => {
 
 const WHITEBOARD_TOOL_KEYS: Record<string, ToolType> = { p: 'pen', h: 'highlighter', e: 'eraser', t: 'text' };
 
-const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, assets = {} }) => {
+const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, assets = {}, instanceId, isActive }) => {
   const baseCanvasRef = useRef<HTMLCanvasElement>(null);
   const highlighterCanvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -195,6 +197,11 @@ const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileN
   const [selectedElement, setSelectedElement] = useState<SelectedElement>(null);
   const [mediaUploadStatus, setMediaUploadStatus] = useState('');
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
+  // The status bar shows one save indicator for every open editor.
+  useEffect(() => {
+    if (instanceId) reportEditorSaveStatus(instanceId, saveStatus);
+  }, [instanceId, saveStatus]);
+  useEffect(() => () => { if (instanceId) reportEditorSaveStatus(instanceId, null); }, [instanceId]);
   const lastSavedData = useRef<string>('');
   const historyRef = useRef<WhiteboardSnapshot[]>([]);
   const historyIndexRef = useRef<number>(-1);
@@ -884,11 +891,17 @@ const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileN
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!ownsKeyEvent(e, instanceId, isActive)) return;
       const target = e.target as HTMLElement | null;
-      const isTypingTarget = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      const isTypingTarget = isTyping(target);
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleManualSave();
+        return;
+      }
+      // Text boxes keep their own undo.
+      if (isTypingTarget) {
+        if (e.key === 'Escape' && editingTextId) finishTextEditing(editingTextId, true);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -931,7 +944,7 @@ const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileN
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedElement, editingTextId]);
+  }, [selectedElement, editingTextId, instanceId, isActive]);
 
   const clearCanvas = async () => {
     const confirmed = await confirmDialog({
@@ -967,6 +980,24 @@ const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileN
     () => (selectedElement?.kind === 'media' ? mediaElements.find(element => element.id === selectedElement.id) || null : null),
     [selectedElement, mediaElements]
   );
+
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Whiteboard', [
+    { id: 'wb:pen', label: 'Tool: Pen', hotkey: 'P', icon: Pen, run: () => setActiveTool('pen') },
+    { id: 'wb:highlighter', label: 'Tool: Highlighter', hotkey: 'H', icon: Highlighter, run: () => setActiveTool('highlighter') },
+    { id: 'wb:eraser', label: 'Tool: Eraser', hotkey: 'E', icon: Eraser, run: () => setActiveTool('eraser') },
+    { id: 'wb:text', label: 'Tool: Text', hotkey: 'T', icon: TypeIcon, run: () => setActiveTool('text') },
+    { id: 'wb:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => void handleUndo() },
+    { id: 'wb:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => void handleRedo() },
+  ], [
+    { keys: 'P', desc: 'Pen' },
+    { keys: 'H', desc: 'Highlighter' },
+    { keys: 'E', desc: 'Eraser' },
+    { keys: 'T', desc: 'Text' },
+    { keys: 'Del', desc: 'Delete the selected text or image' },
+    { keys: 'Esc', desc: 'Finish editing text, or clear the selection' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
 
   return (
     <div
@@ -1171,7 +1202,6 @@ const WhiteboardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileN
             <Redo2 className="w-4 h-4" />
           </button>
           <button onClick={clearCanvas} className="text-faint hover:text-danger p-2" title="Clear the whole whiteboard" aria-label="Clear whiteboard"><Trash2 className="w-4 h-4" /></button>
-          <SaveIndicator status={saveStatus} onSaveNow={handleManualSave} />
         </div>
       </div>
 

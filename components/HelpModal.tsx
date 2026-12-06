@@ -1,9 +1,12 @@
 import React from 'react';
 import { Modal } from './ui';
+import type { EditorCommandSet } from '../stores/useEditorCommandStore';
 
 interface HelpModalProps {
   isOpen: boolean;
   onClose: () => void;
+  /** The open editor's own shortcuts, listed first. */
+  editor?: EditorCommandSet;
 }
 
 /** Every global shortcut, shared by this modal and Settings → Hotkeys. */
@@ -35,18 +38,32 @@ export const SHORTCUTS: { keys: string; desc: string }[] = [
   { keys: 'Ctrl + Y', desc: 'Redo (inside editors)' },
 ];
 
-const HelpModal: React.FC<HelpModalProps> = ({ isOpen, onClose }) => (
+const ShortcutList: React.FC<{ shortcuts: { keys: string; desc: string }[] }> = ({ shortcuts }) => (
+  <div className="divide-y divide-border rounded-lg border border-border">
+    {shortcuts.map(({ keys, desc }) => (
+      <div key={`${keys}-${desc}`} className="flex items-center gap-4 px-3 py-2">
+        <span className="flex w-40 shrink-0 flex-wrap gap-1">
+          {keys.split(' + ').map(k => <kbd key={k} className="kbd h-5 px-1.5">{k}</kbd>)}
+        </span>
+        <span className="text-[0.8125rem] text-muted">{desc}</span>
+      </div>
+    ))}
+  </div>
+);
+
+const HelpModal: React.FC<HelpModalProps> = ({ isOpen, onClose, editor }) => (
   <Modal open={isOpen} onClose={onClose} title="Keyboard shortcuts" size="lg">
-    <div className="divide-y divide-border rounded-lg border border-border">
-      {SHORTCUTS.map(({ keys, desc }) => (
-        <div key={keys} className="flex items-center gap-4 px-3 py-2">
-          <span className="flex w-40 shrink-0 gap-1">
-            {keys.split(' + ').map(k => <kbd key={k} className="kbd h-5 px-1.5">{k}</kbd>)}
-          </span>
-          <span className="text-[0.8125rem] text-muted">{desc}</span>
-        </div>
-      ))}
-    </div>
+    {editor && editor.shortcuts.length > 0 && (
+      <section className="mb-5">
+        <h3 className="mb-2 text-[0.8125rem] font-medium text-content">In this {editor.title.toLowerCase()}</h3>
+        <ShortcutList shortcuts={editor.shortcuts} />
+      </section>
+    )}
+    <section>
+      {editor && editor.shortcuts.length > 0 && <h3 className="mb-2 text-[0.8125rem] font-medium text-content">Everywhere</h3>}
+      {/* With an editor open, its own list above covers the in-editor keys. */}
+      <ShortcutList shortcuts={editor && editor.shortcuts.length > 0 ? SHORTCUTS.filter(s => !/\(inside (documents|editors)\)/.test(s.desc)) : SHORTCUTS} />
+    </section>
   </Modal>
 );
 

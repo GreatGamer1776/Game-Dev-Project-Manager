@@ -5,7 +5,7 @@ import {
   AlignLeft, AlignCenter, AlignRight, Group, Ungroup, Unlink, Scissors, ArrowUp, ArrowDown, Copy, Merge, Ratio, Upload, ClipboardCopy, Link2,
 } from 'lucide-react';
 import { EditorProps } from '../types';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { useEditorDocument } from '../hooks/useEditorDocument';
 import { showMenu, MenuEntry } from '../stores/useMenuStore';
 import { toast } from '../stores/useUiStore';
 import {
@@ -26,6 +26,7 @@ import { uid } from '../utils/id';
 import { ColorField, SliderField } from './vector/ColorField';
 import VectorInspector from './vector/VectorInspector';
 import { Box, GUIDE_SPAN, MOVE_THRESHOLD, MeasurementLabel, boxOf, fmt, handleConfigsFor, lineRotationDeg, vertexAngles, ScaleHandle } from './vector/geometry';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 type Tool = 'select' | 'vertex' | 'edge' | 'pen' | 'circle' | 'text' | 'fill' | 'eyedropper' | 'axis' | 'pan';
 
@@ -43,7 +44,6 @@ const TOOLS: { id: Tool; label: string; key: string; icon: React.ComponentType<{
 ];
 
 
-const SAVE_DEBOUNCE_MS = 300;
 const GRID = 20;
 const ZOOM_MIN = 0.1;
 const ZOOM_MAX = 8;
@@ -99,10 +99,18 @@ type Drag =
   | { mode: 'resize-image'; id: string; orig: { x: number; y: number; width: number; height: number } };
 
 /** Vertex/edge vector drawing (modelled on store-app's .vec editor) that compiles straight to SVG. */
-const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, assets = {}, onAddAsset, projectFiles = [] }) => {
-  const [doc, setDoc] = useState<VectorDoc>(() => parseVector(initialContent));
-  const docRef = useRef(doc);
-  const history = useUndoRedo<VectorDoc>(doc);
+const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, assets = {}, onAddAsset, projectFiles = [], instanceId, isActive }) => {
+  const vdoc = useEditorDocument<VectorDoc>(() => parseVector(initialContent), onSave, {
+    content: initialContent,
+    parse: parseVector,
+    instanceId,
+    isActive,
+    // The editor's own key handler does undo/redo (it also clears the selection).
+    keys: false,
+    onExternalChange: () => resetInteraction(),
+  });
+  const doc = vdoc.data;
+  const docRef = vdoc.dataRef;
   const [tool, setToolState] = useState<Tool>('pen');
   const [selection, setSelection] = useState<Selection>(emptySelection);
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
@@ -145,31 +153,15 @@ const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName,
 
   // --- Persistence & history ---------------------------------------------------------
 
-  const saveTimer = useRef<number | null>(null);
-  const flush = useCallback(() => {
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = null;
-    onSave(docRef.current);
-  }, [onSave]);
-  const flushRef = useRef(flush);
-  flushRef.current = flush;
-  useEffect(() => () => { if (saveTimer.current) flushRef.current(); }, []);
-
-  const commit = (next: VectorDoc, record = true) => {
-    if (next === docRef.current) return;
-    docRef.current = next;
-    setDoc(next);
-    if (record) history.pushState(next);
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(flush, SAVE_DEBOUNCE_MS);
-  };
-  const restore = (next: VectorDoc | undefined) => {
-    if (!next) return;
+  const commit = (next: VectorDoc) => vdoc.update(() => next);
+  /** Undo/redo or outside changes can remove what's selected or half-drawn. */
+  const resetInteraction = () => {
     setSelection(emptySelection());
     setChain([]);
     setEdgeFirst(null);
-    commit(next, false);
   };
+  const undo = () => { resetInteraction(); vdoc.undo(); };
+  const redo = () => { resetInteraction(); vdoc.redo(); };
 
   const setTool = (t: Tool) => {
     setToolState(t);
@@ -1165,8 +1157,9 @@ const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName,
         if (target.tagName !== 'BUTTON') { setSpaceDown(true); e.preventDefault(); }
         return;
       }
-      if (mod && key === 'z') { e.preventDefault(); restore(e.shiftKey ? history.redo() : history.undo()); return; }
-      if (mod && key === 'y') { e.preventDefault(); restore(history.redo()); return; }
+      if (mod && key === 's') { e.preventDefault(); vdoc.flushSave(); return; }
+      if (mod && key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+      if (mod && key === 'y') { e.preventDefault(); redo(); return; }
       if (viewMode) {
         if (key === 'escape') setViewMode(false);
         return;
@@ -1262,6 +1255,30 @@ const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName,
   const editingText = editing ? doc.texts.find(t => t.id === editing.id) : undefined;
   const editingQuad = editingText ? resolveTextQuad(vmap, editingText) : null;
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Vector drawing', [
+    ...TOOLS.map(t => ({ id: `vector:tool-${t.id}`, label: `Tool: ${t.label.split(' — ')[0]}`, hotkey: t.key, icon: t.icon, run: () => setTool(t.id) })),
+    { id: 'vector:fit', label: 'Zoom to fit', hotkey: 'Shift 1', run: () => fitView() },
+    { id: 'vector:select-all', label: 'Select all', hotkey: 'Ctrl A', run: () => selectAll() },
+    { id: 'vector:undo', label: 'Undo', hotkey: 'Ctrl Z', run: () => undo() },
+    { id: 'vector:redo', label: 'Redo', hotkey: 'Ctrl Y', run: () => redo() },
+  ], [
+    ...TOOLS.map(t => ({ keys: t.key, desc: t.label })),
+    { keys: 'Space + drag', desc: 'Pan' },
+    { keys: 'Ctrl + A', desc: 'Select all' },
+    { keys: 'Ctrl + C', desc: 'Copy' },
+    { keys: 'Ctrl + V', desc: 'Paste' },
+    { keys: 'Ctrl + D', desc: 'Duplicate' },
+    { keys: 'Del', desc: 'Delete the selection' },
+    { keys: 'Arrows', desc: 'Nudge the selection (Shift: 10 px)' },
+    { keys: 'G', desc: 'Group selected points (Shift + G ungroups)' },
+    { keys: 'Shift + 1', desc: 'Zoom to fit' },
+    { keys: 'Shift + 0', desc: 'Zoom to 100%' },
+    { keys: '+', desc: 'Zoom in (- zooms out)' },
+    { keys: 'Esc', desc: 'Finish the line, leave the group, or clear the selection' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div ref={rootRef} className="flex h-full flex-col bg-bg">
       {/* Toolbar */}
@@ -1328,8 +1345,8 @@ const VectorEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName,
           <button type="button" className={cn('icon-btn', snapAnchor && 'is-active')} title="Snapping" aria-label="Snapping options" onClick={e => setSnapAnchor(snapAnchor ? null : e.currentTarget)}>
             <Magnet className="h-4 w-4" />
           </button>
-          <button type="button" className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!history.canUndo} onClick={() => restore(history.undo())}><Undo2 className="h-4 w-4" /></button>
-          <button type="button" className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo" disabled={!history.canRedo} onClick={() => restore(history.redo())}><Redo2 className="h-4 w-4" /></button>
+          <button type="button" className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!vdoc.canUndo} onClick={undo}><Undo2 className="h-4 w-4" /></button>
+          <button type="button" className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo" disabled={!vdoc.canRedo} onClick={redo}><Redo2 className="h-4 w-4" /></button>
           {sep}
           <button type="button" className="icon-btn" title="Zoom out (-)" aria-label="Zoom out" onClick={() => zoomBy(1 / 1.2)}><ZoomOut className="h-4 w-4" /></button>
           <button type="button" className="h-7 min-w-[3rem] rounded-md px-1 text-[12px] tabular-nums text-muted hover:bg-surface-hover" title="Reset to 100% (Shift+0)" onClick={() => setView(v => ({ ...v, zoom: 1 }))}>

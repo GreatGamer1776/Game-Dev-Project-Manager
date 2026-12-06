@@ -14,11 +14,17 @@ export type PersistedAppState = {
   /** Bookmarked file ids, per project id. */
   bookmarks?: Record<string, string[]>;
   /** Split-pane layout + each pane's tabs (see hooks/useWorkspace). */
-  workspace?: {
-    layout: unknown;
-    panes: Record<string, { tabs: Array<{ fileId: string | null; pinned: boolean }>; activeIndex: number }>;
-    activePaneId: string;
-  };
+  workspace?: PersistedWorkspaceState;
+  /** Every project's last layout, so switching back restores its tabs. */
+  workspaces?: Record<string, PersistedWorkspaceState>;
+  /** Recently opened file ids, per project id. */
+  recentFiles?: Record<string, string[]>;
+};
+
+export type PersistedWorkspaceState = {
+  layout: unknown;
+  panes: Record<string, { tabs: Array<{ fileId: string | null; pinned: boolean }>; activeIndex: number }>;
+  activePaneId: string;
 };
 
 export interface AuthUser {

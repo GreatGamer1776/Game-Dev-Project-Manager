@@ -69,14 +69,26 @@ const migrateKanbanContent = (content: any) => {
   };
 };
 
+// Every project update passes through normalizeProject, so content that is
+// already in shape must keep its identity: editors compare content by
+// reference to tell their own saves apart from changes made elsewhere.
+const todoContentIsCurrent = (content: any) =>
+  Array.isArray(content?.items) && content.items.every((item: any) =>
+    item && typeof item === 'object' && !('category' in item) && TODO_STATUS_VALUES.has(item.status) && item.completed === (item.status === 'Done'));
+
+const kanbanContentIsCurrent = (content: any) =>
+  Array.isArray(content?.tasks) && content.tasks.every((task: any) =>
+    task && typeof task === 'object' && !('category' in task) && BUG_STATUS_VALUES.has(task.status)
+    && typeof task.description === 'string' && typeof task.createdAt === 'number');
+
 const migrateProjectFile = (file: ProjectFile): ProjectFile => {
   switch (file.type) {
     case 'changelog':
       return { ...file, type: 'doc' };
     case 'todo':
-      return { ...file, content: migrateTodoContent(file.content) };
+      return todoContentIsCurrent(file.content) ? file : { ...file, content: migrateTodoContent(file.content) };
     case 'kanban':
-      return { ...file, content: migrateKanbanContent(file.content) };
+      return kanbanContentIsCurrent(file.content) ? file : { ...file, content: migrateKanbanContent(file.content) };
     default:
       return file;
   }

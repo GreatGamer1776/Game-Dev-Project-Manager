@@ -1,10 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Save, Plus, AlertCircle, ChevronLeft, ChevronRight, X, Trash2, Search, Filter, Pencil, Loader2, Check, Link as LinkIcon, ArrowUpDown, Calendar, Undo2, Redo2 } from 'lucide-react';
-import { Bug, BugSeverity, BugStatus, EditorProps } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
-import { useUndoRedo } from '../hooks/useUndoRedo';
-import { confirmDialog } from '../stores/useUiStore';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { Plus, AlertCircle, ChevronLeft, ChevronRight, X, Trash2, Search, Filter, Pencil, Check, Link as LinkIcon, ArrowUpDown, Calendar, Undo2, Redo2, ListPlus, CheckSquare } from 'lucide-react';
+import { Bug, BugSeverity, BugStatus, EditorProps, Priority } from '../types';
+import { useEditorDocument } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../hooks/useItemNavigation';
+import { confirmDialog, toast } from '../stores/useUiStore';
+import { getFileItems, itemMarkdownLink } from '../utils/fileItems';
+import LinkedText from './ui/LinkedText';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 const FILE_LINK_DRAG_MIME = 'application/x-gdpm-file-id';
 type BugSort = 'Newest' | 'Oldest' | 'Severity' | 'Due Date';
@@ -16,7 +19,8 @@ const BUG_STATUS_DOT: Record<BugStatus, string> = {
   Resolved: 'bg-success',
   Closed: 'bg-faint',
 };
-const COLUMN_CARD_ESTIMATE = 250;
+/** Starting guess for one card plus its gap; replaced by the measured average. */
+const COLUMN_CARD_ESTIMATE = 150;
 const COLUMN_OVERSCAN = 3;
 
 const migrateBug = (bug: any): Bug => {
@@ -29,15 +33,18 @@ const migrateBug = (bug: any): Bug => {
   };
 };
 
-const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], onOpenFile, activeFileId }) => {
-  const [bugs, setBugs] = useState<Bug[]>(() => (initialContent?.tasks || []).map(migrateBug));
-  const undoRedo = useUndoRedo<Bug[]>((initialContent?.tasks || []).map(migrateBug));
-  
-  // Save Status
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
-  const lastSavedData = useRef(JSON.stringify(initialContent?.tasks || []));
-  const latestBugsRef = useRef<Bug[]>((initialContent?.tasks || []).map(migrateBug));
-  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+const parseBugs = (raw: unknown): Bug[] => {
+  const tasks = (raw as { tasks?: unknown } | null)?.tasks;
+  return Array.isArray(tasks) ? tasks.map(migrateBug) : [];
+};
+const serializeBugs = (tasks: Bug[]) => ({ tasks });
+
+const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], onOpenFile, activeFileId, instanceId, isActive, navigationTarget, onNavigationHandled, onOpenItem, onOpenHref, onCreateTask }) => {
+  const doc = useEditorDocument<Bug[]>(() => parseBugs(initialContent), onSave, {
+    content: initialContent, parse: parseBugs, serialize: serializeBugs, instanceId, isActive,
+  });
+  const bugs = doc.data;
+  const setBugs = doc.set;
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingBug, setEditingBug] = useState<Bug | null>(null);
@@ -79,7 +86,29 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
     Resolved: 600,
     Closed: 600
   });
-  const fileLookup = React.useMemo(() => new Map(projectFiles.map(f => [f.id, f.name])), [projectFiles]);
+  // The project's task list, for the "fixed by" task on each bug.
+  const taskFile = projectFiles.find(f => f.type === 'todo');
+  const taskById = React.useMemo(() => new Map((taskFile ? getFileItems(taskFile) : []).map(i => [i.id, i])), [taskFile]);
+
+  const createTaskForBug = (bug: Bug) => {
+    if (!onCreateTask || !activeFileId) return;
+    const priority: Priority = bug.severity === 'Critical' || bug.severity === 'High' ? 'High' : bug.severity === 'Medium' ? 'Medium' : 'Low';
+    const taskId = onCreateTask({
+      text: `Fix: ${bug.title}`,
+      priority,
+      bugId: bug.id,
+      description: `Bug: ${itemMarkdownLink(bug.title, activeFileId, bug.id)}`,
+      ...(bug.dueDate ? { dueDate: bug.dueDate } : {}),
+      ...(bug.tags?.length ? { tags: bug.tags } : {}),
+    });
+    if (!taskId) {
+      toast.error('This project has no task list.');
+      return;
+    }
+    setBugs(prev => prev.map(b => (b.id === bug.id ? { ...b, taskId } : b)));
+    const todoId = taskFile?.id;
+    if (todoId) toast.withAction('Task created in the task list.', { label: 'Open', run: () => onOpenItem?.(todoId, taskId) });
+  };
   const linkableFiles = React.useMemo(
     () => projectFiles.filter(f => f.id !== activeFileId).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
     [projectFiles, activeFileId]
@@ -91,39 +120,6 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
       file.name.toLowerCase().includes(query) || file.id.toLowerCase().includes(query)
     );
   }, [linkableFiles, linkPickerQuery]);
-
-  const clearSaveStatusTimer = () => {
-    if (saveStatusTimerRef.current) {
-      clearTimeout(saveStatusTimerRef.current);
-      saveStatusTimerRef.current = null;
-    }
-  };
-
-  const persistBugs = (nextBugs: Bug[]) => {
-    onSave({ tasks: nextBugs });
-    lastSavedData.current = JSON.stringify(nextBugs);
-    latestBugsRef.current = nextBugs;
-  };
-
-  const flushPendingSave = () => {
-    const nextBugs = latestBugsRef.current;
-    if (JSON.stringify(nextBugs) === lastSavedData.current) return;
-    persistBugs(nextBugs);
-  };
-
-  useEffect(() => {
-    const migratedBugs = (initialContent?.tasks || []).map(migrateBug);
-    setBugs(migratedBugs);
-    undoRedo.reset(migratedBugs);
-    lastSavedData.current = JSON.stringify(migratedBugs);
-    latestBugsRef.current = migratedBugs;
-    clearSaveStatusTimer();
-    setSaveStatus('saved');
-  }, [initialContent]);
-
-  useEffect(() => {
-    latestBugsRef.current = bugs;
-  }, [bugs]);
 
   useEffect(() => {
     if (linkableFiles.length > 0) return;
@@ -146,64 +142,6 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
   useEffect(() => {
     setSelectedBugIds(current => current.filter(id => bugs.some(bug => bug.id === id)));
   }, [bugs]);
-
-  // Autosave Logic
-  useEffect(() => {
-    const currentData = JSON.stringify(bugs);
-    if (currentData === lastSavedData.current) return;
-
-    setSaveStatus('unsaved');
-    const timer = setTimeout(() => {
-      handleManualSave();
-    }, 2000);
-
-    return () => clearTimeout(timer);
-  }, [bugs]);
-
-  useEffect(() => {
-    return () => {
-      clearSaveStatusTimer();
-      flushPendingSave();
-    };
-  }, []);
-
-  // Keyboard Shortcuts
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-        e.preventDefault();
-        handleManualSave();
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        const prev = undoRedo.undo();
-        if (prev !== undefined) setBugs(prev);
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
-        e.preventDefault();
-        const next = undoRedo.redo();
-        if (next !== undefined) setBugs(next);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [bugs, undoRedo]);
-
-  // Push to undo stack when bugs change
-  const lastUndoPushRef = useRef(JSON.stringify(bugs));
-  useEffect(() => {
-    const serialized = JSON.stringify(bugs);
-    if (serialized === lastUndoPushRef.current) return;
-    lastUndoPushRef.current = serialized;
-    undoRedo.pushState(bugs);
-  }, [bugs, undoRedo]);
-
-  const handleManualSave = () => {
-    clearSaveStatusTimer();
-    setSaveStatus('saving');
-    persistBugs(latestBugsRef.current);
-    saveStatusTimerRef.current = setTimeout(() => setSaveStatus('saved'), 500);
-  };
 
   const resetForm = () => {
     setNewTitle('');
@@ -399,39 +337,16 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
     setNewDesc(prev => `${prev}${prev ? '\n' : ''}[${file.name}](file://${file.id})`);
   };
 
-  const renderDescriptionWithLinks = (text: string) => {
-    const nodes: React.ReactNode[] = [];
-    const regex = /\[([^\]]+)\]\(file:\/\/([^)]+)\)/g;
-    let lastIdx = 0;
-    let match: RegExpExecArray | null = null;
+  const filteredBugIdsRef = useRef<Set<string>>(new Set());
+  const [pendingRevealId, setPendingRevealId] = useState<string | null>(null);
 
-    while ((match = regex.exec(text)) !== null) {
-      if (match.index > lastIdx) {
-        nodes.push(<span key={`txt-${lastIdx}`}>{text.slice(lastIdx, match.index)}</span>);
-      }
-      const label = match[1];
-      const fileId = match[2];
-      const linkedName = fileLookup.get(fileId);
-      nodes.push(
-        <button
-          key={`lnk-${fileId}-${match.index}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenFile?.(fileId);
-          }}
-          className={`underline underline-offset-2 ${linkedName ? 'text-accent hover:text-accent-hover' : 'text-faint line-through'}`}
-          title={linkedName ? `Open ${linkedName}` : 'Linked file not found'}
-        >
-          {label}
-        </button>
-      );
-      lastIdx = regex.lastIndex;
-    }
-    if (lastIdx < text.length) {
-      nodes.push(<span key={`txt-end-${lastIdx}`}>{text.slice(lastIdx)}</span>);
-    }
-    return nodes.length > 0 ? nodes : text;
-  };
+  // A followed link, search result, or outline click: show that bug.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    const bug = target.itemId ? doc.dataRef.current.find(b => b.id === target.itemId) : undefined;
+    if (!bug) return;
+    if (!filteredBugIdsRef.current.has(bug.id)) resetBoardFilters();
+    setPendingRevealId(bug.id);
+  });
 
   const resetBoardFilters = () => {
     setSearchQuery('');
@@ -524,6 +439,48 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
       }
     });
 
+  filteredBugIdsRef.current = new Set(filteredBugs.map(bug => bug.id));
+
+  // Long columns render only the cards in view, sized by this estimate. Keep
+  // it at the real average so spacers match and nothing jumps while scrolling.
+  const [cardEstimate, setCardEstimate] = useState(COLUMN_CARD_ESTIMATE);
+  useLayoutEffect(() => {
+    let total = 0;
+    let count = 0;
+    for (const body of Object.values(columnBodyRefs.current)) {
+      if (!body) continue;
+      for (const el of Array.from(body.querySelectorAll<HTMLElement>(':scope > [data-item-id]'))) {
+        total += el.offsetHeight + 8; // space-y-2
+        count += 1;
+      }
+    }
+    if (count < 3) return;
+    const average = Math.round(total / count);
+    if (Math.abs(average - cardEstimate) > 10) setCardEstimate(average);
+  });
+
+  // Once filters are clear, scroll the bug's column to it (columns with many
+  // cards only render what is in view) and highlight the card.
+  useEffect(() => {
+    if (!pendingRevealId) return;
+    setPendingRevealId(null);
+    const bug = filteredBugs.find(b => b.id === pendingRevealId);
+    if (!bug) return;
+    const column = filteredBugs.filter(b => b.status === bug.status);
+    const body = columnBodyRefs.current[bug.status];
+    if (body && column.length > 32) {
+      const index = column.findIndex(b => b.id === bug.id);
+      const top = Math.max(0, index * cardEstimate - body.clientHeight / 2 + cardEstimate / 2);
+      body.scrollTop = top;
+      setColumnScrollTop(prev => ({ ...prev, [bug.status]: top }));
+      // Already centred; a smooth scroll here would re-window the list mid-flight.
+      revealItemElement(instanceId, bug.id, 20, false);
+      return;
+    }
+    revealItemElement(instanceId, bug.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingRevealId]);
+
   const selectedBugSet = new Set(selectedBugIds);
   const visibleColumns: BugStatus[] = filterStatus === 'All' ? BUG_COLUMNS : [filterStatus];
 
@@ -545,11 +502,16 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
     return () => observers.forEach(observer => observer.disconnect());
   }, [visibleColumns]);
 
-  const setColumnBodyRef = (status: BugStatus) => (el: HTMLDivElement | null) => {
-    columnBodyRefs.current[status] = el;
-    if (!el) return;
-    const nextHeight = el.clientHeight || 600;
-    setColumnViewportHeights(prev => (prev[status] === nextHeight ? prev : { ...prev, [status]: nextHeight }));
+  // Stable ref callbacks: a new one each render would run (and set state) on every commit.
+  const columnRefCallbacks = useRef<Partial<Record<BugStatus, (el: HTMLDivElement | null) => void>>>({});
+  const setColumnBodyRef = (status: BugStatus) => {
+    columnRefCallbacks.current[status] ??= (el: HTMLDivElement | null) => {
+      columnBodyRefs.current[status] = el;
+      if (!el) return;
+      const nextHeight = el.clientHeight || 600;
+      setColumnViewportHeights(prev => (prev[status] === nextHeight ? prev : { ...prev, [status]: nextHeight }));
+    };
+    return columnRefCallbacks.current[status]!;
   };
 
   const handleColumnScroll = (status: BugStatus) => (e: React.UIEvent<HTMLDivElement>) => {
@@ -557,95 +519,85 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
     setColumnScrollTop(prev => (prev[status] === nextTop ? prev : { ...prev, [status]: nextTop }));
   };
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Bug tracker', [
+    { id: 'kanban:new', label: 'Report bug', icon: Plus, run: () => handleOpenCreate() },
+    { id: 'kanban:clear-filters', label: 'Clear filters and search', icon: Filter, run: () => resetBoardFilters() },
+    ...(selectedBugIds.length > 0 ? [
+      { id: 'kanban:delete-selected', label: `Delete ${selectedBugIds.length} selected bug${selectedBugIds.length === 1 ? '' : 's'}`, icon: Trash2, run: () => void deleteSelectedBugs() },
+      { id: 'kanban:clear-selection', label: 'Clear selection', icon: X, run: () => clearBugSelection() },
+    ] : []),
+    { id: 'kanban:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'kanban:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Drag', desc: 'Move a bug to another column (selected bugs move together)' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="h-full flex flex-col bg-bg">
-      <div className="h-11 border-b border-border flex items-center justify-between px-6 bg-bg sticky top-0 z-10 shrink-0">
-        <div className="flex gap-3">
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-0.5 mr-1">
-              <button onClick={() => { const prev = undoRedo.undo(); if (prev !== undefined) setBugs(prev); }} disabled={!undoRedo.canUndo} className="p-1.5 rounded text-faint hover:text-content hover:bg-surface-hover disabled:opacity-30 disabled:pointer-events-none transition-colors" title="Undo (Ctrl+Z)"><Undo2 className="w-4 h-4" /></button>
-              <button onClick={() => { const next = undoRedo.redo(); if (next !== undefined) setBugs(next); }} disabled={!undoRedo.canRedo} className="p-1.5 rounded text-faint hover:text-content hover:bg-surface-hover disabled:opacity-30 disabled:pointer-events-none transition-colors" title="Redo (Ctrl+Y)"><Redo2 className="w-4 h-4" /></button>
-            </div>
-            <SaveIndicator status={saveStatus} onSaveNow={handleManualSave} />
-
-            <button
-                onClick={handleOpenCreate}
-                className="btn-tool"
-            >
-                <Plus />
-                Report bug
-            </button>
-          </div>
+      {/* Toolbar */}
+      <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-bg px-3 [scrollbar-width:thin]">
+        <button onClick={doc.undo} disabled={!doc.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
+        <button onClick={doc.redo} disabled={!doc.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        <span className="mx-1 h-4 w-px shrink-0 bg-border" />
+        <button onClick={handleOpenCreate} className="btn-tool" title="Report a bug">
+          <Plus className="w-3.5 h-3.5" /> Report bug
+        </button>
+        <div className="relative ml-2 w-44 shrink-0">
+          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter bugs"
+            aria-label="Filter bugs by title, description, or tags"
+            className="h-7 w-full rounded-md border border-border bg-surface-raised pl-7 pr-2 text-[12px] text-content outline-none placeholder:text-faint focus:border-accent"
+          />
         </div>
+        <select
+          value={filterSeverity}
+          onChange={(e) => setFilterSeverity(e.target.value as 'All' | BugSeverity)}
+          aria-label="Filter by severity"
+          title="Filter by severity"
+          className={`h-7 shrink-0 rounded-md border bg-surface-raised px-1.5 text-[12px] outline-none focus:border-accent ${filterSeverity === 'All' ? 'border-border text-muted' : 'border-accent/60 text-content'}`}
+        >
+          <option value="All">Any severity</option>
+          {(['Critical', 'High', 'Medium', 'Low'] as const).map(sev => <option key={sev} value={sev}>{sev}</option>)}
+        </select>
+        <select
+          value={filterStatus}
+          onChange={(e) => setFilterStatus(e.target.value as 'All' | BugStatus)}
+          aria-label="Show one column"
+          title="Show one column"
+          className={`h-7 shrink-0 rounded-md border bg-surface-raised px-1.5 text-[12px] outline-none focus:border-accent ${filterStatus === 'All' ? 'border-border text-muted' : 'border-accent/60 text-content'}`}
+        >
+          <option value="All">All columns</option>
+          {BUG_COLUMNS.map(status => <option key={status} value={status}>{status}</option>)}
+        </select>
+        <label className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-surface-raised pl-1.5 text-[12px] text-muted focus-within:border-accent" title="Sort cards in each column">
+          <ArrowUpDown className="h-3.5 w-3.5 text-faint" />
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as BugSort)}
+            aria-label="Sort bugs"
+            className="h-full bg-transparent pr-1 text-[12px] text-muted outline-none"
+          >
+            <option value="Newest">Newest</option>
+            <option value="Oldest">Oldest</option>
+            <option value="Severity">Severity</option>
+            <option value="Due Date">Due date</option>
+          </select>
+        </label>
+        {(searchQuery || filterSeverity !== 'All' || filterStatus !== 'All' || sortBy !== 'Newest') && (
+          <button onClick={resetBoardFilters} className="icon-btn" title="Clear filters" aria-label="Clear filters">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+        <span className="ml-auto shrink-0 pl-3 text-[11px] tabular-nums text-faint">
+          {filteredBugs.length === bugs.length ? `${bugs.length} bug${bugs.length === 1 ? '' : 's'}` : `${filteredBugs.length} of ${bugs.length} bugs`}
+        </span>
       </div>
-
-      <div className="px-6 py-4 border-b border-border flex flex-wrap gap-3 items-center bg-surface">
-         <div className="relative w-56">
-              <Search className="w-4 h-4 text-faint absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search bugs"
-                className="w-full bg-bg border border-border rounded-md py-1.5 pl-9 pr-3 text-sm text-content focus:outline-none focus:border-border-strong"
-              />
-         </div>
-         <div className="h-6 w-px bg-surface-raised hidden lg:block"></div>
-         <div className="flex items-center gap-2 text-sm text-muted">
-            <Filter className="w-4 h-4" />
-            <span>Severity</span>
-            <div className="flex gap-1 bg-bg p-1 rounded-lg border border-border">
-               {(['All', 'Low', 'Medium', 'High', 'Critical'] as const).map(sev => (
-                 <button
-                   key={sev}
-                   onClick={() => setFilterSeverity(sev)}
-                   className={`px-2 py-0.5 rounded text-xs font-medium transition-colors ${
-                     filterSeverity === sev 
-                       ? 'bg-surface-raised text-content shadow-sm' 
-                       : 'text-faint hover:text-content'
-                   }`}
-                 >
-                   {sev}
-                 </button>
-               ))}
-            </div>
-         </div>
-          <div className="flex items-center gap-2 bg-bg border border-border rounded-md px-2 py-1.5 text-xs text-content">
-             <span>Status</span>
-             <select
-               value={filterStatus}
-              onChange={(e) => setFilterStatus(e.target.value as 'All' | BugStatus)}
-              className="bg-transparent focus:outline-none text-xs text-content"
-            >
-              <option value="All">All</option>
-              {BUG_COLUMNS.map(status => (
-                <option key={status} value={status}>{status}</option>
-               ))}
-             </select>
-          </div>
-          <div className="flex items-center gap-2 bg-bg border border-border rounded-md px-2 py-1.5 text-xs text-content">
-             <ArrowUpDown className="w-3.5 h-3.5 text-faint" />
-             <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as BugSort)}
-              className="bg-transparent focus:outline-none text-xs text-content"
-            >
-              <option value="Newest">Newest</option>
-              <option value="Oldest">Oldest</option>
-              <option value="Severity">Severity</option>
-              <option value="Due Date">Due Date</option>
-            </select>
-         </div>
-         <button
-           onClick={resetBoardFilters}
-           className="px-2.5 py-1.5 rounded-md border border-border bg-bg text-xs text-content hover:text-content"
-         >
-           Reset filters
-         </button>
-          <div className="ml-auto text-xs text-faint">
-             Showing {filteredBugs.length} of {bugs.length} bugs
-          </div>
-       </div>
 
       {selectedBugIds.length > 0 && (
         <div className="border-b border-border bg-surface px-6 py-3">
@@ -677,12 +629,13 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
              const shouldVirtualize = colBugs.length > 32;
              const viewportHeight = columnViewportHeights[status] || 600;
              const scrollTop = columnScrollTop[status] || 0;
-             const virtualCount = Math.ceil(viewportHeight / COLUMN_CARD_ESTIMATE) + COLUMN_OVERSCAN * 2;
-             const virtualStart = shouldVirtualize ? Math.max(0, Math.floor(scrollTop / COLUMN_CARD_ESTIMATE) - COLUMN_OVERSCAN) : 0;
+             // Cards vary in height; render enough that shorter ones still fill the view.
+             const virtualCount = Math.ceil(viewportHeight / Math.max(60, cardEstimate * 0.7)) + COLUMN_OVERSCAN * 2;
+             const virtualStart = shouldVirtualize ? Math.max(0, Math.floor(scrollTop / cardEstimate) - COLUMN_OVERSCAN) : 0;
              const virtualEnd = shouldVirtualize ? Math.min(colBugs.length, virtualStart + virtualCount) : colBugs.length;
              const visibleBugs = shouldVirtualize ? colBugs.slice(virtualStart, virtualEnd) : colBugs;
-             const topSpacerHeight = shouldVirtualize ? virtualStart * COLUMN_CARD_ESTIMATE : 0;
-             const bottomSpacerHeight = shouldVirtualize ? Math.max(0, (colBugs.length - virtualEnd) * COLUMN_CARD_ESTIMATE) : 0;
+             const topSpacerHeight = shouldVirtualize ? virtualStart * cardEstimate : 0;
+             const bottomSpacerHeight = shouldVirtualize ? Math.max(0, (colBugs.length - virtualEnd) * cardEstimate) : 0;
              
              return (
                <div 
@@ -712,6 +665,7 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
                        return (
                         <div 
                           key={bug.id}
+                          data-item-id={bug.id}
                           draggable
                           onDragStart={(e) => handleDragStart(e, bug.id)}
                           onDragEnd={handleDragEnd}
@@ -737,6 +691,16 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
                                     </span>
                                 </button>
                                 <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                 {onCreateTask && taskFile && !(bug.taskId && taskById.has(bug.taskId)) && (
+                                   <button
+                                     onClick={(e) => { e.preventDefault(); e.stopPropagation(); createTaskForBug(bug); }}
+                                     className="p-1 text-faint hover:text-accent hover:bg-surface-hover rounded cursor-pointer"
+                                     title="Create a task to fix this bug"
+                                     aria-label="Create task"
+                                   >
+                                     <ListPlus className="w-4 h-4" />
+                                   </button>
+                                 )}
                                  <button 
                                      onClick={(e) => handleOpenEdit(e, bug)}
                                      className="p-1 text-faint hover:text-accent hover:bg-surface-hover rounded cursor-pointer"
@@ -780,9 +744,23 @@ const KanbanBoard: React.FC<EditorProps> = ({ initialContent, onSave, fileName, 
                          )}
                          {bug.description && (
                            <p className="text-xs text-faint line-clamp-2 mb-3 break-words">
-                             {renderDescriptionWithLinks(bug.description)}
+                             <LinkedText text={bug.description} files={projectFiles} onOpenHref={onOpenHref} />
                            </p>
                          )}
+                         {bug.taskId && taskFile && (() => {
+                           const task = taskById.get(bug.taskId);
+                           return (
+                             <button
+                               type="button"
+                               onClick={(e) => { e.stopPropagation(); onOpenItem?.(taskFile.id, bug.taskId!); }}
+                               title={task ? `Fixed by task: ${task.label}` : 'The linked task was deleted'}
+                               className={`mb-1 flex max-w-full items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-[11px] hover:border-border-strong ${!task ? 'text-faint line-through' : task.done ? 'text-success' : 'text-muted hover:text-content'}`}
+                             >
+                               <CheckSquare className="h-3 w-3 shrink-0" />
+                               <span className="truncate">Task · {task ? task.group : 'deleted'}</span>
+                             </button>
+                           );
+                         })()}
                          
                          <div className="flex justify-between items-center mt-3 pt-3 border-t border-border pointer-events-auto relative z-10">
                            {status !== 'Open' ? (

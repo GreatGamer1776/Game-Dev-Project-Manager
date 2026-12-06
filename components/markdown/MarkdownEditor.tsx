@@ -46,7 +46,8 @@ export interface MarkdownEditorHandle {
   undo: () => void;
   redo: () => void;
   focus: () => void;
-  revealLine: (line: number) => void;
+  /** Scroll to a 0-based line; with `match`, select that text in it. */
+  revealLine: (line: number, match?: string) => void;
 }
 
 interface MarkdownEditorProps {
@@ -532,12 +533,15 @@ const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorProps>(({
     undo: () => { if (viewRef.current) undo(viewRef.current); },
     redo: () => { if (viewRef.current) redo(viewRef.current); },
     focus: () => viewRef.current?.focus(),
-    revealLine: line => {
+    revealLine: (line, match) => {
       const view = viewRef.current;
       if (!view) return;
       const target = view.state.doc.line(Math.min(Math.max(1, line + 1), view.state.doc.lines));
+      const at = match ? target.text.toLowerCase().indexOf(match.toLowerCase()) : -1;
       view.dispatch({
-        selection: EditorSelection.cursor(target.to),
+        selection: at >= 0
+          ? EditorSelection.range(target.from + at, target.from + at + match!.length)
+          : EditorSelection.cursor(target.to),
         effects: EditorView.scrollIntoView(target.from, { y: 'start', yMargin: 24 }),
       });
       view.focus();

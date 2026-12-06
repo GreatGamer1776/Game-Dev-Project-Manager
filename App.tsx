@@ -8,7 +8,8 @@ import JSZip from 'jszip';
 import Dashboard from './components/Dashboard';
 import CommandPalette, { PaletteCommand, PaletteMode } from './components/CommandPalette';
 import HelpModal from './components/HelpModal';
-import { Project, ViewState, ProjectFile, FileType, EditorProps, ProjectFolder, TaskNavigationTarget } from './types';
+import { Project, ViewState, ProjectFile, FileType, EditorProps, ProjectFolder, ItemNavigationTarget, TodoItem } from './types';
+import { getFileItems, itemNounFor, parseItemHref, itemMarkdownLink } from './utils/fileItems';
 import { useProjectStore } from './stores/useProjectStore';
 import { api, setUnauthorizedHandler, getAuthToken, PersistedAppState } from './services/api';
 import { useAuthStore } from './stores/useAuthStore';
@@ -20,6 +21,8 @@ import AdminUsersModal from './components/AdminUsersModal';
 import { UiFeedback, Logo, cn } from './components/ui';
 import { SettingsModal } from './components/SettingsModal';
 import { useSettingsStore } from './stores/useSettingsStore';
+import { useAnyEditorUnsaved } from './stores/useEditorStatusStore';
+import { useEditorCommandStore } from './stores/useEditorCommandStore';
 import { getFileTypeMeta, SINGLE_INSTANCE_FILE_TYPES, MANDATORY_SINGLETON_FILES, GRAPH_VIEW_ID, CODEX_VIEW_ID, VIRTUAL_VIEW_FILES, isVirtualView } from './components/fileTypes';
 import { resolveWikilink, renameWikilinks, extractTags, applyTemplateVariables, formatDate } from './utils/markdown';
 import { INSERT_TEXT_EVENT, InsertTextDetail } from './utils/events';
@@ -28,6 +31,7 @@ import {
 } from './utils/projectModel';
 import { uid } from './utils/id';
 import { ENTRY_KINDS, EntryKind, WORLD_FOLDER, entryTemplate, getEntryKindMeta, mapStrings } from './utils/worldModel';
+import { EDITOR_INSTANCE_ATTR } from './hooks/useEditorDocument';
 import { useWorkspace, PersistedLeaf, PersistedWorkspace, Edge, OpenMode, currentFileOf } from './hooks/useWorkspace';
 import WorkspaceLayout, { TabDragPayload } from './components/shell/WorkspaceLayout';
 import Sidebar, { LeftTab } from './components/shell/Sidebar';
@@ -129,6 +133,23 @@ const EditorLoadingFallback = () => (
 const defaultFileOf = (project: Project): string | null =>
   (project.files.find(f => f.type === 'doc') || project.files.find(f => !SINGLE_INSTANCE_FILE_TYPES.has(f.type)) || project.files[0])?.id ?? null;
 
+/**
+ * A project's saved tabs and splits, minus files deleted since. Null when
+ * nothing worth restoring is left.
+ */
+const restorableWorkspace = (project: Project, saved: PersistedWorkspace | undefined): PersistedWorkspace | null => {
+  if (!saved?.layout || !saved.panes) return null;
+  const exists = (id: string | null) => !id || isVirtualView(id) || project.files.some(f => f.id === id);
+  const panes = Object.fromEntries(Object.entries(saved.panes).map(([id, pane]) => {
+    const tabs = pane.tabs || [];
+    const active = tabs[pane.activeIndex];
+    const kept = tabs.filter(t => exists(t.fileId));
+    const activeIndex = active ? Math.max(0, kept.indexOf(active)) : 0;
+    return [id, { ...pane, tabs: kept, activeIndex }];
+  }));
+  return Object.values(panes).some(p => p.tabs.some(t => t.fileId)) ? { ...saved, panes } : null;
+};
+
 const App: React.FC = () => {
   const projects = useProjectStore(state => state.projects);
   const isLoaded = useProjectStore(state => state.isLoaded);
@@ -171,24 +192,33 @@ const App: React.FC = () => {
   const [pendingTitleRename, setPendingTitleRename] = useState<string | null>(null);
   const [searchFocusSignal, setSearchFocusSignal] = useState(0);
   const [revealRequest, setRevealRequest] = useState<{ fileId: string; nonce: number } | null>(null);
-  const [taskNavigationTarget, setTaskNavigationTarget] = useState<TaskNavigationTarget | null>(null);
+  const [navigationTarget, setNavigationTarget] = useState<ItemNavigationTarget | null>(null);
   const [recentFileIds, setRecentFileIds] = useState<string[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [searchRequest, setSearchRequest] = useState<{ query: string; nonce: number } | null>(null);
   /** Bookmarked file ids per project (persisted in per-user app state). */
   const [bookmarks, setBookmarks] = useState<Record<string, string[]>>({});
+  /** Tabs and splits of the projects you're not in, restored when you switch back. */
+  const [savedWorkspaces, setSavedWorkspaces] = useState<Record<string, PersistedWorkspace>>({});
+  /** Recently opened files of the projects you're not in. */
+  const [savedRecents, setSavedRecents] = useState<Record<string, string[]>>({});
+  const savedRecentsRef = useRef(savedRecents);
+  savedRecentsRef.current = savedRecents;
   const prefs = useUiStore(state => state.prefs);
+  const editorsUnsaved = useAnyEditorUnsaved();
 
   const projectsRef = useRef<Project[]>([]);
   const persistedProjectsRef = useRef<Project[]>([]);
-  const taskNavigationRequestRef = useRef(0);
+  const navigationRequestRef = useRef(0);
   const deletedProjectIdsRef = useRef<Set<string>>(new Set());
   projectsRef.current = projects;
 
   const activeProject = projects.find(p => p.id === activeProjectId);
   const activeFile = isVirtualView(activeFileId) && activeProject ? VIRTUAL_VIEW_FILES[activeFileId] : activeProject?.files.find(f => f.id === activeFileId);
   const activeLeaf = ws.activeLeaf;
+  // Commands and shortcuts of the editor in the active tab.
+  const editorCommandSet = useEditorCommandStore(s => (activeLeaf ? s.sets[activeLeaf.id] : undefined));
   const inProject = currentView === ViewState.PROJECT && Boolean(activeProject);
 
   // --- Session ---------------------------------------------------------------
@@ -281,13 +311,10 @@ const App: React.FC = () => {
           setCurrentView(ViewState.PROJECT);
           setActiveProjectId(project.id);
           const savedWorkspace = savedAppState.workspace as PersistedWorkspace | undefined;
-          if (savedWorkspace?.layout && savedWorkspace.panes) {
+          const restored = restorableWorkspace(project, savedWorkspace);
+          if (restored) {
             // Split layout from the last session, minus deleted files.
-            const panes = Object.fromEntries(Object.entries(savedWorkspace.panes).map(([id, pane]) => [id, {
-              ...pane,
-              tabs: (pane.tabs || []).filter(t => exists(t.fileId)),
-            }]));
-            ws.reset({ ...savedWorkspace, panes });
+            ws.reset(restored);
           } else {
             // Older saved state: a single row of tabs.
             let saved: PersistedLeaf[] = (savedAppState.tabs || []).filter(t => exists(t.fileId));
@@ -305,6 +332,12 @@ const App: React.FC = () => {
           ws.reset(null);
         }
         setBookmarks(savedAppState?.bookmarks && typeof savedAppState.bookmarks === 'object' ? savedAppState.bookmarks : {});
+        const isRecord = (value: unknown): value is Record<string, any> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+        setSavedWorkspaces(isRecord(savedAppState?.workspaces) ? savedAppState.workspaces as Record<string, PersistedWorkspace> : {});
+        const recents = isRecord(savedAppState?.recentFiles) ? savedAppState.recentFiles as Record<string, string[]> : {};
+        savedRecentsRef.current = recents;
+        setSavedRecents(recents);
+        if (project && savedAppState?.currentView === ViewState.PROJECT) setRecentFileIds(Array.isArray(recents[project.id]) ? recents[project.id] : []);
         // Docked by default — only a persisted `false` keeps it hidden.
         setLeftOpen(!window.matchMedia('(max-width: 767px)').matches && savedAppState?.filePanelOpen !== false);
         setRightOpen(!window.matchMedia('(max-width: 767px)').matches && savedAppState?.rightPanelOpen === true);
@@ -365,7 +398,7 @@ const App: React.FC = () => {
   // Session layout (view, project, tabs, docks) — debounced, it changes often.
   const persistedWorkspace = ws.toPersisted();
   const activePersistedPane = persistedWorkspace.panes[persistedWorkspace.activePaneId];
-  const appStateKey = JSON.stringify([currentView, activeProjectId, activeFileId, leftOpen, rightOpen, persistedWorkspace, bookmarks]);
+  const appStateKey = JSON.stringify([currentView, activeProjectId, activeFileId, leftOpen, rightOpen, persistedWorkspace, bookmarks, savedWorkspaces, savedRecents, recentFileIds]);
   useEffect(() => {
     if (!isLoaded || !authUser) return;
     const state: PersistedAppState = {
@@ -379,6 +412,8 @@ const App: React.FC = () => {
       tabs: activePersistedPane?.tabs ?? [],
       activeTabIndex: activePersistedPane?.activeIndex ?? 0,
       bookmarks,
+      workspaces: activeProjectId && currentView === ViewState.PROJECT ? { ...savedWorkspaces, [activeProjectId]: persistedWorkspace } : savedWorkspaces,
+      recentFiles: activeProjectId ? { ...savedRecents, [activeProjectId]: recentFileIds } : savedRecents,
     };
     const handle = window.setTimeout(() => {
       api.saveAppState(state).catch(err => console.error('Failed to save app state:', err));
@@ -391,8 +426,8 @@ const App: React.FC = () => {
   // --- Workspace bookkeeping -------------------------------------------------
 
   useEffect(() => {
-    setTaskNavigationTarget(null);
-    setRecentFileIds([]);
+    setNavigationTarget(null);
+    setRecentFileIds(activeProjectId ? savedRecentsRef.current[activeProjectId] || [] : []);
     setRenaming(null);
   }, [activeProjectId]);
 
@@ -432,11 +467,33 @@ const App: React.FC = () => {
 
   const getActiveProject = () => projectsRef.current.find(p => p.id === activeProjectId);
 
-  const enterProject = (project: Project) => {
+  /** Remember the open project's tabs, splits, and recent files before leaving it. */
+  const stashActiveProject = () => {
+    if (!activeProjectId || currentView !== ViewState.PROJECT) return;
+    const snapshot = ws.toPersisted();
+    const recents = recentFileIds;
+    const projectId = activeProjectId;
+    setSavedWorkspaces(prev => ({ ...prev, [projectId]: snapshot }));
+    setSavedRecents(prev => {
+      const next = { ...prev, [projectId]: recents };
+      savedRecentsRef.current = next;
+      return next;
+    });
+  };
+
+  const enterProject = (project: Project, { fresh = false } = {}) => {
+    if (project.id === activeProjectId && currentView === ViewState.PROJECT) return;
+    stashActiveProject();
     setActiveProjectId(project.id);
     setCurrentView(ViewState.PROJECT);
-    const fileId = defaultFileOf(project);
-    ws.resetTabs(fileId ? [{ fileId, pinned: false }] : [], 0);
+    // Back where you left off: the same tabs and splits.
+    const saved = fresh ? null : restorableWorkspace(project, savedWorkspaces[project.id]);
+    if (saved) {
+      ws.reset(saved);
+    } else {
+      const fileId = defaultFileOf(project);
+      ws.resetTabs(fileId ? [{ fileId, pinned: false }] : [], 0);
+    }
     if (!isMobile) setLeftOpen(true);
   };
 
@@ -446,6 +503,7 @@ const App: React.FC = () => {
   };
 
   const goToDashboard = () => {
+    stashActiveProject();
     setActiveProjectId(null);
     setCurrentView(ViewState.DASHBOARD);
     ws.reset(null);
@@ -469,7 +527,7 @@ const App: React.FC = () => {
       projectsRef.current = next;
       return next;
     });
-    enterProject(newProject);
+    enterProject(newProject, { fresh: true });
   };
 
   const handleUpdateProject = (id: string, updates: { name: string; description: string; icon?: string }) => {
@@ -520,13 +578,24 @@ const App: React.FC = () => {
     }
     setProjects(prev => prev.filter(p => p.id !== id));
     persistedProjectsRef.current = persistedProjectsRef.current.filter(p => p.id !== id);
-    setBookmarks(prev => {
+    const forget = <V,>(prev: Record<string, V>) => {
       if (!(id in prev)) return prev;
       const next = { ...prev };
       delete next[id];
       return next;
+    };
+    setBookmarks(forget);
+    setSavedWorkspaces(forget);
+    setSavedRecents(prev => {
+      const next = forget(prev);
+      savedRecentsRef.current = next;
+      return next;
     });
-    if (activeProjectId === id) goToDashboard();
+    if (activeProjectId === id) {
+      setActiveProjectId(null);
+      setCurrentView(ViewState.DASHBOARD);
+      ws.reset(null);
+    }
     toast.success(`Deleted "${project.name}".`);
   };
 
@@ -581,19 +650,22 @@ const App: React.FC = () => {
     });
   };
 
-  /** Only documents and the graph re-sync live, so only they may show in two panes. */
+  /**
+   * Every editor but the whiteboard (a raster image) picks up changes made in
+   * another pane, so any other file may be shown in two panes at once.
+   */
   const canDuplicate = (fileId: string | null) =>
-    !fileId || isVirtualView(fileId) || getActiveProject()?.files.find(f => f.id === fileId)?.type === 'doc';
+    !fileId || isVirtualView(fileId) || getActiveProject()?.files.find(f => f.id === fileId)?.type !== 'whiteboard';
 
   const openFile = (fileId: string, mode: OpenMode = 'current') => {
-    setTaskNavigationTarget(null);
+    setNavigationTarget(null);
     if ((mode === 'split-right' || mode === 'split-down') && !canDuplicate(fileId)) {
       // Move the existing tab into the split instead of opening a second editor.
       const existing = ws.findLeaf(fileId);
       if (existing) {
         if (existing.paneId === ws.activePaneId && ws.panes[existing.paneId]?.leaves.length === 1) {
           ws.setActiveLeaf(existing.paneId, existing.leafId);
-          toast.info('Already open here — only documents can be shown in two panes at once.');
+          toast.info('Already open here — a whiteboard can only be shown in one pane at a time.');
           return;
         }
         ws.moveLeaf(existing.paneId, existing.leafId, ws.activePaneId, { edge: mode === 'split-right' ? 'right' : 'bottom' });
@@ -641,7 +713,7 @@ const App: React.FC = () => {
     const existing = ws.findLeaf(fileId);
     if (existing && !canDuplicate(fileId)) {
       if (edge && existing.paneId === paneId && ws.panes[paneId]?.leaves.length === 1) {
-        toast.info('Already open here — only documents can be shown in two panes at once.');
+        toast.info('Already open here — a whiteboard can only be shown in one pane at a time.');
         return;
       }
       ws.moveLeaf(existing.paneId, existing.leafId, paneId, edge ? { edge } : { beforeLeafId: null });
@@ -662,16 +734,34 @@ const App: React.FC = () => {
     openFile(fileId);
   };
 
-  const handleOpenTaskFromLink = (fileId: string, taskId: string) => {
+  /** Open a file and have its editor scroll to and highlight a place in it. */
+  const navigateTo = (target: Omit<ItemNavigationTarget, 'requestKey'>, mode: OpenMode = 'current') => {
+    openFile(target.fileId, mode);
+    navigationRequestRef.current += 1;
+    setNavigationTarget({ ...target, requestKey: navigationRequestRef.current });
+  };
+
+  /** Follow a link to one item (a task, bug, event, row...). */
+  const openItem = (fileId: string, itemId: string, mode: OpenMode = 'current') => {
     const file = getActiveProject()?.files.find(f => f.id === fileId);
-    const items = (file?.content as { items?: Array<{ id?: string }> } | undefined)?.items;
-    if (!file || file.type !== 'todo' || !Array.isArray(items) || !items.some(item => item?.id === taskId)) {
-      toast.error('Linked task was not found in this project.');
+    if (!file) {
+      toast.error('Linked file was not found in this project.');
       return;
     }
-    openFile(fileId);
-    taskNavigationRequestRef.current += 1;
-    setTaskNavigationTarget({ fileId, taskId, requestKey: taskNavigationRequestRef.current });
+    if (!getFileItems(file).some(item => item.id === itemId)) {
+      toast.error(`That ${itemNounFor(file.type)} no longer exists in ${file.name}.`);
+      openFile(fileId, mode);
+      return;
+    }
+    navigateTo({ fileId, itemId }, mode);
+  };
+
+  const handleOpenTaskFromLink = (fileId: string, taskId: string) => openItem(fileId, taskId);
+
+  const copyItemLink = (fileId: string, itemId: string) => {
+    const file = getActiveProject()?.files.find(f => f.id === fileId);
+    const item = file && getFileItems(file).find(i => i.id === itemId);
+    if (item) void copyToClipboard(itemMarkdownLink(item.label, fileId, itemId), 'Link copied.');
   };
 
   const createFile = (
@@ -737,9 +827,9 @@ const App: React.FC = () => {
       const id = href.slice('file://'.length);
       if (getActiveProject()?.files.some(f => f.id === id)) openFile(id, mode);
       else toast.error('Linked file was not found in this project.');
-    } else if (href.startsWith('task://')) {
-      const [fileId, taskId] = href.slice('task://'.length).split('/');
-      if (fileId && taskId) handleOpenTaskFromLink(fileId, taskId);
+    } else if (href.startsWith('item://') || href.startsWith('task://')) {
+      const target = parseItemHref(href);
+      if (target) openItem(target.fileId, target.itemId, mode);
     } else if (href.startsWith('wikilink:')) {
       const target = decode(href.slice('wikilink:'.length).split('#')[0]).trim();
       const project = getActiveProject();
@@ -1054,6 +1144,17 @@ const App: React.FC = () => {
     updateProjectState(updated);
   };
 
+  /** Adds a task to the top of the project's task list (e.g. "Create task" on a bug). */
+  const createTask = (task: Partial<TodoItem> & { text: string }): string | null => {
+    const todo = getActiveProject()?.files.find(f => f.type === 'todo');
+    if (!todo) return null;
+    const content = todo.content && typeof todo.content === 'object' ? todo.content : {};
+    const items: TodoItem[] = Array.isArray(content.items) ? content.items : [];
+    const newItem: TodoItem = { id: uid(), completed: false, status: 'To Do', priority: 'Medium', ...task };
+    updateFileContent(todo.id, { ...content, items: [newItem, ...items] });
+    return newItem.id;
+  };
+
   // --- Derived view data -----------------------------------------------------
 
   const folderPathOf = useCallback((file: ProjectFile) => {
@@ -1091,6 +1192,10 @@ const App: React.FC = () => {
 
   const commands: PaletteCommand[] = [
     { id: 'switcher', group: 'Quick switcher', label: 'Open', hotkey: 'Ctrl O', icon: FileSearch, run: () => setPaletteMode('files') },
+    // The open editor's own commands come first.
+    ...(inProject && editorCommandSet ? editorCommandSet.commands.map(command => ({
+      id: `editor:${command.id}`, group: editorCommandSet.title, label: command.label, hotkey: command.hotkey, icon: command.icon, run: command.run,
+    })) : []),
     ...(inProject ? [
       { id: 'new-doc', group: 'Files', label: 'New document', hotkey: 'Alt N', icon: FilePlus2, run: () => createFile('doc') },
       ...CREATABLE_TYPES.filter(t => t !== 'doc').map(type => ({
@@ -1205,7 +1310,10 @@ const App: React.FC = () => {
       const target = e.target as HTMLElement | null;
       const typing = !!target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
 
-      if (mod && !e.shiftKey && !e.altKey && (e.code === 'KeyK' || e.code === 'KeyO')) {
+      if (mod && !e.shiftKey && !e.altKey && e.code === 'KeyS') {
+        // Editors save on their own (and flush on Ctrl+S); never the browser's "Save page".
+        e.preventDefault();
+      } else if (mod && !e.shiftKey && !e.altKey && (e.code === 'KeyK' || e.code === 'KeyO')) {
         e.preventDefault();
         h.togglePalette('files');
       } else if (mod && !e.shiftKey && !e.altKey && e.code === 'KeyP') {
@@ -1356,7 +1464,14 @@ const App: React.FC = () => {
             onRevealActive={activeFileId && !isVirtualView(activeFileId) ? () => revealFile(activeFileId) : null}
           />
         ) : leftTab === 'search' ? (
-          <SearchPanel files={activeProject.files} onOpenFile={id => openFile(id)} focusSignal={searchFocusSignal} queryRequest={searchRequest} />
+          <SearchPanel
+            files={activeProject.files}
+            onOpenFile={(id, newTab) => openFile(id, newTab ? 'new-tab' : 'current')}
+            onOpenItem={(fileId, itemId, newTab) => openItem(fileId, itemId, newTab ? 'new-tab' : 'current')}
+            onOpenLine={(fileId, line, text, newTab) => navigateTo({ fileId, line, text }, newTab ? 'new-tab' : 'current')}
+            focusSignal={searchFocusSignal}
+            queryRequest={searchRequest}
+          />
         ) : leftTab === 'bookmarks' ? (
           <BookmarksPanel
             files={activeProject.files}
@@ -1394,6 +1509,8 @@ const App: React.FC = () => {
         leafId={ws.activeLeaf?.id}
         onCopyId={copyFileId}
         folderPath={activeFile ? folderPathOf(activeFile) : []}
+        onOpenItem={(fileId, itemId, newTab) => openItem(fileId, itemId, newTab ? 'new-tab' : 'current')}
+        onCopyItemLink={copyItemLink}
       />
     </aside>
   );
@@ -1478,7 +1595,7 @@ const App: React.FC = () => {
               startRename={isActivePane && pendingTitleRename === file.id}
               onRenameStarted={() => setPendingTitleRename(null)}
             />
-            <div className="relative min-h-0 flex-1 overflow-hidden">
+            <div className="relative min-h-0 flex-1 overflow-hidden" {...{ [EDITOR_INSTANCE_ATTR]: leaf.id }}>
               <EditorErrorBoundary key={`${leaf.id}:${file.id}`} fileName={file.name}>
                 <React.Suspense fallback={<EditorLoadingFallback />}>
                   {file.id === GRAPH_VIEW_ID ? (
@@ -1499,12 +1616,16 @@ const App: React.FC = () => {
                     projectFiles: activeProject.files,
                     activeFileId: file.id,
                     instanceId: leaf.id,
+                    isActive: isActivePane,
                     onOpenFile: handleOpenFileFromLink,
                     onOpenTask: handleOpenTaskFromLink,
                     onOpenHref: openHref,
                     projectFolders: activeProject.folders,
-                    taskNavigationTarget: taskNavigationTarget?.fileId === file.id ? taskNavigationTarget : null,
-                    onTaskNavigationHandled: () => setTaskNavigationTarget(null),
+                    onOpenItem: openItem,
+                    onCreateTask: createTask,
+                    // Only the pane that was just navigated shows the item.
+                    navigationTarget: isActivePane && navigationTarget?.fileId === file.id ? navigationTarget : null,
+                    onNavigationHandled: () => setNavigationTarget(null),
                   })}
                 </React.Suspense>
               </EditorErrorBoundary>
@@ -1587,7 +1708,7 @@ const App: React.FC = () => {
           appears if a save fails, so the failure is never silent. */}
       {(inProject || saveState === 'error') && (
         <StatusBar
-          saveState={saveState}
+          saveState={saveState === 'saved' && editorsUnsaved ? 'pending' : saveState}
           file={inProject ? activeFile : undefined}
           files={activeProject?.files || []}
           projectName={inProject ? activeProject?.name : undefined}
@@ -1610,7 +1731,7 @@ const App: React.FC = () => {
         templates={templateDocs(activeProject).map(f => ({ id: f.id, name: f.name }))}
         onPickTemplate={insertTemplate}
       />
-      <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
+      <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} editor={inProject ? editorCommandSet : undefined} />
       <SettingsModal />
       <AdminUsersModal open={showAdminUsers} onClose={() => setShowAdminUsers(false)} />
       <UiFeedback />

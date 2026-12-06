@@ -8,15 +8,16 @@ import {
   StickyNote, FileSymlink, Link2, BoxSelect, Maximize, Undo2, Redo2, Trash2, ExternalLink, Pencil, Palette, ArrowRight,
 } from 'lucide-react';
 import { EditorProps, ProjectFile } from '../types';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { useEditorDocument } from '../hooks/useEditorDocument';
+import { useItemNavigation, revealFlowNode } from '../hooks/useItemNavigation';
 import { showMenu } from '../stores/useMenuStore';
 import { promptDialog } from '../stores/useUiStore';
 import { uid } from '../utils/id';
 import { getFileTypeMeta } from './fileTypes';
 import MarkdownView from './markdown/MarkdownView';
 import SearchPicker, { PickerItem } from './ui/SearchPicker';
-import { cn, SaveIndicator } from './ui';
-import type { SaveStatus } from './ui';
+import { cn } from './ui';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 // JSON Canvas-compatible document (https://jsoncanvas.org), as Obsidian uses.
 type Side = 'top' | 'right' | 'bottom' | 'left';
@@ -59,7 +60,6 @@ const CANVAS_COLORS: { id: string; name: string; rgb: string }[] = [
 ];
 const colorRgb = (color?: string) => CANVAS_COLORS.find(c => c.id === color)?.rgb;
 const FILE_LINK_DRAG_MIME = 'application/x-gdpm-file-id';
-const SAVE_DEBOUNCE_MS = 400;
 
 const parseCanvas = (raw: unknown): CanvasDoc => {
   const doc = raw && typeof raw === 'object' ? raw as Partial<CanvasDoc> : {};
@@ -312,45 +312,55 @@ const fromFlow = (nodes: Node<CanvasNodeData>[], edges: Edge[]): CanvasDoc => ({
   })),
 });
 
-const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], assets = {}, onOpenFile, onOpenHref, activeFileId }) => {
-  const initial = useMemo(() => parseCanvas(initialContent), []); // eslint-disable-line react-hooks/exhaustive-deps
+const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFiles = [], assets = {}, onOpenFile, onOpenHref, activeFileId, instanceId, isActive, navigationTarget, onNavigationHandled }) => {
+  const doc = useEditorDocument<CanvasDoc>(() => parseCanvas(initialContent), onSave, {
+    content: initialContent, parse: parseCanvas, instanceId, isActive,
+  });
+  const initial = useMemo(() => doc.data, []); // eslint-disable-line react-hooks/exhaustive-deps
   const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNodeData>(initial.nodes.map(toFlowNode));
   const [edges, setEdges, onEdgesChange] = useEdgesState(initial.edges.map(toFlowEdge));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [filePicker, setFilePicker] = useState<HTMLElement | null>(null);
-  const history = useUndoRedo<CanvasDoc>(initial);
   const flow = useReactFlow();
+
+  // A followed link, search result, or outline click: select the node and
+  // bring it into view.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (!target.itemId || !doc.dataRef.current.nodes.some(n => n.id === target.itemId)) return;
+    revealFlowNode(
+      instanceId,
+      target.itemId,
+      id => setNodes(ns => ns.map(n => (n.selected === (n.id === id) ? n : { ...n, selected: n.id === id }))),
+      id => flow.fitView({ nodes: [{ id }], padding: 0.6, maxZoom: 1.2, duration: 300 }),
+    );
+  });
   const wrapperRef = useRef<HTMLDivElement>(null);
-  const restoringRef = useRef(false);
-  const lastSavedRef = useRef(JSON.stringify(initial));
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const groupDragRef = useRef<{ ids: string[]; start: { x: number; y: number }; origins: Map<string, { x: number; y: number }> } | null>(null);
 
-  // Debounced save + undo snapshot whenever the serialized doc actually changes.
-  const saveNow = () => {
-    const doc = fromFlow(nodes, edges);
-    const json = JSON.stringify(doc);
-    setSaveStatus('saved');
-    if (json === lastSavedRef.current) return;
-    lastSavedRef.current = json;
-    onSave(doc);
-    if (restoringRef.current) restoringRef.current = false;
-    else history.pushState(doc);
-  };
-  const saveNowRef = useRef(saveNow);
-  saveNowRef.current = saveNow;
-  useEffect(() => {
-    if (JSON.stringify(fromFlow(nodes, edges)) !== lastSavedRef.current) setSaveStatus('unsaved');
-    const timer = window.setTimeout(() => saveNowRef.current(), SAVE_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [nodes, edges]);
+  /** JSON of the canvas both sides last agreed on. */
+  const docJsonRef = useRef(JSON.stringify(initial));
 
-  const restore = (doc: CanvasDoc | undefined) => {
-    if (!doc) return;
-    restoringRef.current = true;
-    setNodes(doc.nodes.map(toFlowNode));
-    setEdges(doc.edges.map(toFlowEdge));
-  };
+  // Canvas edits → the document (saves and undo history). Drags and typing
+  // in a card fold into one undo step.
+  useEffect(() => {
+    const next = fromFlow(nodes, edges);
+    const json = JSON.stringify(next);
+    if (json === docJsonRef.current) return;
+    docJsonRef.current = json;
+    doc.update(() => next, { batch: editingId !== null || nodes.some(n => n.dragging) });
+  }, [nodes, edges]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Undo, redo, or a change made elsewhere → the canvas, keeping the selection.
+  useEffect(() => {
+    const json = JSON.stringify(doc.data);
+    if (json === docJsonRef.current) return;
+    docJsonRef.current = json;
+    setNodes(prev => {
+      const selected = new Set(prev.filter(n => n.selected).map(n => n.id));
+      return doc.data.nodes.map(n => ({ ...toFlowNode(n), ...(selected.has(n.id) ? { selected: true } : {}) }));
+    });
+    setEdges(doc.data.edges.map(toFlowEdge));
+  }, [doc.data, setNodes, setEdges]);
 
   const updateNode = useCallback((id: string, patch: Partial<CanvasNodeData>) => {
     setNodes(ns => ns.map(n => (n.id === id ? { ...n, data: { ...n.data, ...patch } } : n)));
@@ -478,18 +488,20 @@ const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFil
     if (projectFiles.some(f => f.id === id)) addNode({ type: 'file', width: 400, height: 300, file: id }, { x: e.clientX, y: e.clientY });
   };
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (!wrapperRef.current?.contains(document.activeElement) && document.activeElement !== document.body) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveNow(); return; }
-      if (['INPUT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); restore(history.undo()); }
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); restore(history.redo()); }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Canvas', [
+    { id: 'canvas:add-card', label: 'Add card', icon: StickyNote, run: () => addNode({ type: 'text', width: 260, height: 140, text: '' }) },
+    { id: 'canvas:add-link', label: 'Add web link', icon: Link2, run: () => void addLink() },
+    { id: 'canvas:group', label: 'Group selected cards', icon: BoxSelect, run: () => addGroup() },
+    { id: 'canvas:fit', label: 'Zoom to fit', icon: Maximize, run: () => flow.fitView({ padding: 0.2, duration: 250 }) },
+    { id: 'canvas:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'canvas:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Double-click', desc: 'Add a card (on empty canvas) or edit one' },
+    { keys: 'Del', desc: 'Delete the selected cards and connections' },
+    { keys: 'Shift + drag', desc: 'Select several cards' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
 
   return (
     <CanvasContext.Provider value={ctx}>
@@ -515,7 +527,7 @@ const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFil
           nodeTypes={NODE_TYPES}
           edgeTypes={EDGE_TYPES}
           connectionMode={ConnectionMode.Loose}
-          deleteKeyCode={['Backspace', 'Delete']}
+          deleteKeyCode={isActive === false ? null : ['Backspace', 'Delete']}
           zoomOnDoubleClick={false}
           minZoom={0.1}
           maxZoom={3}
@@ -544,8 +556,6 @@ const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFil
           </div>
         )}
 
-        <SaveIndicator status={saveStatus} onSaveNow={saveNow} className="absolute right-3 top-3 z-10 bg-bg/80" />
-
         {/* Obsidian-style bottom toolbar */}
         <div className="absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-0.5 rounded-lg border border-border bg-surface-raised p-1 shadow-pop">
           <button type="button" className="icon-btn h-8 w-8" title="Add card (or double-click the canvas)" aria-label="Add card" onClick={() => addNode({ type: 'text', width: 260, height: 140, text: '' })}><StickyNote className="h-4 w-4" /></button>
@@ -554,8 +564,8 @@ const CanvasInner: React.FC<EditorProps> = ({ initialContent, onSave, projectFil
           <button type="button" className="icon-btn h-8 w-8" title="Group selected cards" aria-label="Add group" onClick={addGroup}><BoxSelect className="h-4 w-4" /></button>
           <span className="mx-1 h-5 w-px bg-border" />
           <button type="button" className="icon-btn h-8 w-8" title="Zoom to fit" aria-label="Zoom to fit" onClick={() => flow.fitView({ padding: 0.2, duration: 250 })}><Maximize className="h-4 w-4" /></button>
-          <button type="button" className="icon-btn h-8 w-8" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!history.canUndo} onClick={() => restore(history.undo())}><Undo2 className="h-4 w-4" /></button>
-          <button type="button" className="icon-btn h-8 w-8" title="Redo (Ctrl+Y)" aria-label="Redo" disabled={!history.canRedo} onClick={() => restore(history.redo())}><Redo2 className="h-4 w-4" /></button>
+          <button type="button" className="icon-btn h-8 w-8" title="Undo (Ctrl+Z)" aria-label="Undo" disabled={!doc.canUndo} onClick={doc.undo}><Undo2 className="h-4 w-4" /></button>
+          <button type="button" className="icon-btn h-8 w-8" title="Redo (Ctrl+Y)" aria-label="Redo" disabled={!doc.canRedo} onClick={doc.redo}><Redo2 className="h-4 w-4" /></button>
         </div>
 
         <SearchPicker

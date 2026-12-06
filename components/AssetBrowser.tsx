@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { ownsKeyEvent } from '../hooks/useEditorDocument';
 import { Upload, Trash2, Copy, Search, Check, Download, FolderOpen, FolderPlus, Folder, ChevronRight, ChevronDown, Music, File as FileIcon, Pencil, ImagePlus, X, Loader2 } from 'lucide-react';
 import { EditorProps } from '../types';
 import { ASSET_LINK_DRAG_MIME, AssetKind, getAssetExtensionFromMime, getAssetKindFromMime, getAssetMimeType } from '../services/assetUtils';
@@ -44,7 +45,7 @@ const normalizeLibraryContent = (content: any, assets: Record<string, string>): 
   return { folders, assetFolderMap, assetNameMap };
 };
 
-const AssetBrowser: React.FC<EditorProps> = ({ initialContent, assets = {}, onAddAsset, onDeleteAsset, onSave, fileName }) => {
+const AssetBrowser: React.FC<EditorProps> = ({ initialContent, assets = {}, onAddAsset, onDeleteAsset, onSave, fileName, instanceId, isActive }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
@@ -407,6 +408,7 @@ const AssetBrowser: React.FC<EditorProps> = ({ initialContent, assets = {}, onAd
   useEffect(() => {
     if (!selectedAssetId) return;
     const onKey = (e: KeyboardEvent) => {
+      if (!ownsKeyEvent(e, instanceId, isActive)) return;
       const target = e.target as HTMLElement | null;
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable || target.closest('[role="dialog"]'))) return;
       if (e.key === 'Escape') { setSelectedAssetId(null); return; }

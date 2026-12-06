@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Save, Plus, Trash2, CheckSquare, Square, Calendar, ChevronDown, ChevronUp, ListChecks, Check, MoreHorizontal, Link as LinkIcon, Tags, X, Search, Filter, ArrowUpDown, Undo2, Redo2 } from 'lucide-react';
+import { Plus, Trash2, CheckSquare, Square, Calendar, ChevronDown, ChevronUp, ListChecks, Check, MoreHorizontal, Link as LinkIcon, Tags, X, Search, Filter, ArrowUpDown, Undo2, Redo2, Flag, Bug as BugIcon } from 'lucide-react';
 import { TodoItem, Priority, SubTask, EditorProps, TodoStatus } from '../types';
-import { SaveIndicator } from './ui/SaveIndicator';
-import { useUndoRedo } from '../hooks/useUndoRedo';
+import { useEditorDocument, ownsKeyEvent, isTypingTarget } from '../hooks/useEditorDocument';
+import { useItemNavigation } from '../hooks/useItemNavigation';
+import { getFileItems, itemHref, itemMarkdownLink } from '../utils/fileItems';
+import LinkedText from './ui/LinkedText';
 import { confirmDialog } from '../stores/useUiStore';
 import { showMenu } from '../stores/useMenuStore';
 import { uid } from '../utils/id';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../stores/useEditorCommandStore';
 
 const FILE_LINK_DRAG_MIME = 'application/x-gdpm-file-id';
 const TASK_LINK_DRAG_MIME = 'application/x-gdpm-task-link';
@@ -65,7 +68,8 @@ const formatTagInput = (tags: string[]) => dedupeTags(tags).join(', ');
 const getDescriptionPreviewText = (description?: string) => {
   if (!description?.trim()) return 'No description';
   return description
-    .replace(/\[([^\]]+)\]\(file:\/\/([^)]+)\)/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:file|item|task|https?):\/\/[^)]+\)/g, '$1')
+    .replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g, (_m, name: string, alias?: string) => alias || name)
     .replace(/\s+/g, ' ')
     .trim();
 };
@@ -168,20 +172,19 @@ const StyledSelect: React.FC<{
   );
 };
 
-const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], onOpenFile, activeFileId, taskNavigationTarget, onTaskNavigationHandled }) => {
-  // Initialize items with migration logic for existing data (missing status)
-  const [items, setItems] = useState<TodoItem[]>(() => {
-    const rawItems = initialContent?.items || [];
-    return rawItems.map(migrateTodoItem);
+const parseTodoItems = (raw: unknown): TodoItem[] => {
+  const items = (raw as { items?: unknown } | null)?.items;
+  return Array.isArray(items) ? items.map(migrateTodoItem) : [];
+};
+
+const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], onOpenFile, activeFileId, navigationTarget, onNavigationHandled, instanceId, isActive, onOpenItem, onOpenHref }) => {
+  // Saves keep any other keys stored alongside the items.
+  const serializeItems = (next: TodoItem[]) => ({ ...(initialContent && typeof initialContent === 'object' ? initialContent : {}), items: next });
+  const doc = useEditorDocument<TodoItem[]>(() => parseTodoItems(initialContent), onSave, {
+    content: initialContent, parse: parseTodoItems, serialize: serializeItems, instanceId, isActive,
   });
-  const undoRedo = useUndoRedo<TodoItem[]>(initialContent?.items?.map(migrateTodoItem) || []);
-  
-  // Save Status
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved'>('saved');
-  const lastSavedData = useRef(JSON.stringify(items));
-  const latestItemsRef = useRef<TodoItem[]>(items);
-  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const items = doc.data;
+  const setItems = doc.set;
 
   // Drag & Drop State
   const [draggedItemIds, setDraggedItemIds] = useState<string[]>([]);
@@ -215,7 +218,17 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
   const [linkPickerQuery, setLinkPickerQuery] = useState('');
   const linkPickerRef = useRef<HTMLDivElement | null>(null);
   const taskCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const fileLookup = React.useMemo(() => new Map(projectFiles.map(f => [f.id, f.name])), [projectFiles]);
+  // The project's roadmap and bug tracker, for the links on each task.
+  const roadmapFile = projectFiles.find(f => f.type === 'roadmap');
+  const roadmapItems = React.useMemo(() => (roadmapFile ? getFileItems(roadmapFile) : []), [roadmapFile]);
+  const roadmapById = React.useMemo(() => new Map(roadmapItems.map(i => [i.id, i])), [roadmapItems]);
+  const bugFile = projectFiles.find(f => f.type === 'kanban');
+  const bugById = React.useMemo(() => new Map((bugFile ? getFileItems(bugFile) : []).map(i => [i.id, i])), [bugFile]);
+  const roadmapOptions = (current?: string): SelectOption[] => [
+    { value: '', label: 'None' },
+    ...roadmapItems.map(i => ({ value: i.id, label: `${i.group === 'Milestones' ? 'Milestone' : 'Phase'}: ${i.label}` })),
+    ...(current && !roadmapById.has(current) ? [{ value: current, label: '(deleted roadmap item)' }] : []),
+  ];
   const linkableFiles = React.useMemo(
     () => projectFiles.filter(f => f.id !== activeFileId).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
     [projectFiles, activeFileId]
@@ -231,64 +244,6 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
     () => Array.from(new Set(items.flatMap(item => item.tags || []))).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })),
     [items]
   );
-
-  const clearAutosaveTimer = React.useCallback(() => {
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-  }, []);
-
-  const clearSaveStatusTimer = React.useCallback(() => {
-    if (saveStatusTimerRef.current) {
-      clearTimeout(saveStatusTimerRef.current);
-      saveStatusTimerRef.current = null;
-    }
-  }, []);
-
-  const persistItems = React.useCallback((nextItems: TodoItem[]) => {
-    onSave({ items: nextItems });
-    lastSavedData.current = JSON.stringify(nextItems);
-    latestItemsRef.current = nextItems;
-  }, [onSave]);
-
-  const scheduleSavedStatus = React.useCallback(() => {
-    clearSaveStatusTimer();
-    saveStatusTimerRef.current = setTimeout(() => {
-      setSaveStatus('saved');
-      saveStatusTimerRef.current = null;
-    }, 500);
-  }, [clearSaveStatusTimer]);
-
-  const flushPendingSave = React.useCallback(() => {
-    const nextItems = latestItemsRef.current;
-    if (JSON.stringify(nextItems) === lastSavedData.current) return;
-    persistItems(nextItems);
-  }, [persistItems]);
-
-  const saveItems = React.useCallback((nextItems: TodoItem[]) => {
-    clearAutosaveTimer();
-    setSaveStatus('saving');
-    persistItems(nextItems);
-    scheduleSavedStatus();
-  }, [clearAutosaveTimer, persistItems, scheduleSavedStatus]);
-
-  // Sync with prop changes
-  useEffect(() => {
-    const rawItems = initialContent?.items || [];
-    const migratedItems = rawItems.map(migrateTodoItem);
-    setItems(migratedItems);
-    undoRedo.reset(migratedItems);
-    lastSavedData.current = JSON.stringify(migratedItems);
-    latestItemsRef.current = migratedItems;
-    clearAutosaveTimer();
-    clearSaveStatusTimer();
-    setSaveStatus('saved');
-  }, [clearAutosaveTimer, clearSaveStatusTimer, initialContent, undoRedo.reset]);
-
-  useEffect(() => {
-    latestItemsRef.current = items;
-  }, [items]);
 
   useEffect(() => {
     if (!linkPickerTaskId) return;
@@ -311,107 +266,46 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
     setLinkPickerQuery('');
   }, [expandedId, linkPickerTaskId]);
 
-  useEffect(() => {
-    if (!taskNavigationTarget || taskNavigationTarget.fileId !== activeFileId) return;
-
-    const targetItem = items.find(item => item.id === taskNavigationTarget.taskId);
-    onTaskNavigationHandled?.();
+  const filteredItemIdsRef = useRef<Set<string>>(new Set());
+  // A followed link, search result, or outline click: show that task.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    const targetItem = target.itemId ? doc.dataRef.current.find(item => item.id === target.itemId) : undefined;
     if (!targetItem) return;
-
+    // A filter would hide it.
+    if (!filteredItemIdsRef.current.has(targetItem.id)) resetTaskFilters();
     setExpandedId(targetItem.id);
     setHighlightedTaskId(targetItem.id);
-
-    const frameId = window.requestAnimationFrame(() => {
+    window.setTimeout(() => {
       taskCardRefs.current[targetItem.id]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
-    const timeoutId = window.setTimeout(() => {
+    }, 60);
+    window.setTimeout(() => {
       setHighlightedTaskId(current => current === targetItem.id ? null : current);
     }, 2500);
-
-    return () => {
-      window.cancelAnimationFrame(frameId);
-      window.clearTimeout(timeoutId);
-    };
-  }, [activeFileId, items, onTaskNavigationHandled, taskNavigationTarget]);
+  });
 
   useEffect(() => {
     setSelectedItemIds(current => current.filter(id => items.some(item => item.id === id)));
   }, [items]);
 
-  // Autosave
-  useEffect(() => {
-    const currentData = JSON.stringify(items);
-    if (currentData === lastSavedData.current) return;
-
-    setSaveStatus('unsaved');
-    clearAutosaveTimer();
-    autosaveTimerRef.current = setTimeout(() => {
-      saveItems(latestItemsRef.current);
-    }, 2000);
-    return clearAutosaveTimer;
-  }, [clearAutosaveTimer, items, saveItems]);
-
-  useEffect(() => {
-    return () => {
-      clearAutosaveTimer();
-      clearSaveStatusTimer();
-      flushPendingSave();
-    };
-  }, [clearAutosaveTimer, clearSaveStatusTimer, flushPendingSave]);
-
-  // Shortcuts
+  // Shortcuts (undo/redo/save come from useEditorDocument)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-        e.preventDefault();
-        handleManualSave();
-      }
+      if (!ownsKeyEvent(e, instanceId, isActive)) return;
       if (isCreateModalOpen) {
         if (e.key === 'Escape') handleCloseCreateModal();
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable || target.closest('[role="dialog"]'))) return;
+      if (isTypingTarget(target) || target?.closest?.('[role="dialog"]')) return;
       if (!e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.key.toLowerCase() === 'n') { e.preventDefault(); openCreateModal(); return; }
         if (selectedItemIds.length > 0 && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); void deleteSelectedItems(); return; }
         if (selectedItemIds.length > 0 && e.key === 'Escape') { clearItemSelection(); return; }
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
-        e.preventDefault();
-        const prev = undoRedo.undo();
-        if (prev !== undefined) setItems(prev);
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) {
-        e.preventDefault();
-        const next = undoRedo.redo();
-        if (next !== undefined) setItems(next);
-      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [undoRedo.redo, undoRedo.undo, isCreateModalOpen, selectedItemIds]);
-
-  // Push to undo stack when items change
-  const lastUndoPushRef = useRef(JSON.stringify(items));
-  useEffect(() => {
-    const serialized = JSON.stringify(items);
-    if (serialized === lastUndoPushRef.current) return;
-    lastUndoPushRef.current = serialized;
-    undoRedo.pushState(items);
-  }, [items, undoRedo.pushState]);
-
-  const handleManualSave = React.useCallback(() => {
-    const nextItems = latestItemsRef.current;
-    if (JSON.stringify(nextItems) === lastSavedData.current) {
-      clearAutosaveTimer();
-      clearSaveStatusTimer();
-      setSaveStatus('saved');
-      return;
-    }
-
-    saveItems(nextItems);
-  }, [clearAutosaveTimer, clearSaveStatusTimer, saveItems]);
+  }, [instanceId, isActive, isCreateModalOpen, selectedItemIds]);
 
   // --- Actions ---
 
@@ -510,9 +404,10 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
   };
 
   const updateItemDescription = (id: string, desc: string) => {
-    setItems(items.map(item => 
+    // Typing folds into one undo step.
+    doc.update(current => current.map(item =>
       item.id === id ? { ...item, description: desc } : item
-    ));
+    ), { batch: true });
   };
 
   const updateItemField = (id: string, patch: Partial<TodoItem>) => {
@@ -600,38 +495,6 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
     e.preventDefault();
     const snippet = `[${file.name}](file://${file.id})`;
     setItems(items.map(item => item.id === itemId ? { ...item, description: `${item.description || ''}${item.description ? '\n' : ''}${snippet}` } : item));
-  };
-
-  const renderTextWithFileLinks = (text: string) => {
-    const nodes: React.ReactNode[] = [];
-    const regex = /\[([^\]]+)\]\(file:\/\/([^)]+)\)/g;
-    let lastIdx = 0;
-    let match: RegExpExecArray | null = null;
-    while ((match = regex.exec(text)) !== null) {
-      if (match.index > lastIdx) {
-        nodes.push(<span key={`txt-${lastIdx}`}>{text.slice(lastIdx, match.index)}</span>);
-      }
-      const fileId = match[2];
-      const exists = fileLookup.has(fileId);
-      nodes.push(
-        <button
-          key={`lnk-${fileId}-${match.index}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpenFile?.(fileId);
-          }}
-          className={`underline underline-offset-2 ${exists ? 'text-accent hover:text-accent' : 'text-faint line-through'}`}
-          title={exists ? `Open ${fileLookup.get(fileId)}` : 'Linked file not found'}
-        >
-          {match[1]}
-        </button>
-      );
-      lastIdx = regex.lastIndex;
-    }
-    if (lastIdx < text.length) {
-      nodes.push(<span key={`txt-end-${lastIdx}`}>{text.slice(lastIdx)}</span>);
-    }
-    return nodes.length ? nodes : text;
   };
 
   // --- Sub Tasks ---
@@ -738,9 +601,9 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
 
     const task = items.find(item => item.id === id);
     if (task && activeFileId) {
-      const taskLink = `[${task.text}](task://${activeFileId}/${task.id})`;
+      const taskLink = itemMarkdownLink(task.text, activeFileId, task.id);
       e.dataTransfer.setData(TASK_LINK_DRAG_MIME, JSON.stringify({ fileId: activeFileId, taskId: task.id, label: task.text }));
-      e.dataTransfer.setData('text/uri-list', `task://${activeFileId}/${task.id}`);
+      e.dataTransfer.setData('text/uri-list', itemHref(activeFileId, task.id));
       e.dataTransfer.setData('text/plain', taskLink);
       return;
     }
@@ -833,18 +696,37 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
           return aIndex - bIndex;
       }
     });
+  filteredItemIdsRef.current = new Set(filteredItems.map(item => item.id));
 
   const selectedItemSet = new Set(selectedItemIds);
   const visibleColumns: TodoStatus[] = filterStatus === 'All' ? TODO_COLUMNS : [filterStatus];
   const boardMinWidth = visibleColumns.length === 1 ? 320 : visibleColumns.length * 260 + (visibleColumns.length - 1) * 16;
   const filtersActive = Boolean(searchQuery) || filterPriority !== 'All' || filterStatus !== 'All' || filterTags.length > 0 || sortBy !== 'Newest';
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Task list', [
+    { id: 'todo:new', label: 'New task', hotkey: 'N', icon: Plus, run: () => openCreateModal() },
+    { id: 'todo:clear-filters', label: 'Clear filters and search', icon: Filter, run: () => resetTaskFilters() },
+    ...(selectedItemIds.length > 0 ? [
+      { id: 'todo:delete-selected', label: `Delete ${selectedItemIds.length} selected task${selectedItemIds.length === 1 ? '' : 's'}`, hotkey: 'Del', icon: Trash2, run: () => void deleteSelectedItems() },
+      { id: 'todo:clear-selection', label: 'Clear selection', hotkey: 'Esc', icon: X, run: () => clearItemSelection() },
+    ] : []),
+    { id: 'todo:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'todo:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'N', desc: 'New task' },
+    { keys: 'Del', desc: 'Delete the selected tasks' },
+    { keys: 'Esc', desc: 'Clear the selection' },
+    { keys: 'Double-click', desc: 'Rename a task (on its title)' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="relative h-full flex flex-col bg-bg">
       {/* Toolbar */}
       <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-bg px-3 [scrollbar-width:thin]">
-        <button onClick={() => { const prev = undoRedo.undo(); if (prev !== undefined) setItems(prev); }} disabled={!undoRedo.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
-        <button onClick={() => { const next = undoRedo.redo(); if (next !== undefined) setItems(next); }} disabled={!undoRedo.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
+        <button onClick={doc.undo} disabled={!doc.canUndo} className="icon-btn" title="Undo (Ctrl+Z)" aria-label="Undo"><Undo2 className="w-4 h-4" /></button>
+        <button onClick={doc.redo} disabled={!doc.canRedo} className="icon-btn" title="Redo (Ctrl+Y)" aria-label="Redo"><Redo2 className="w-4 h-4" /></button>
         <span className="mx-1 h-4 w-px shrink-0 bg-border" />
         <button
           onClick={() => openCreateModal()}
@@ -912,7 +794,6 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
         <span className="ml-auto shrink-0 pl-3 text-[11px] tabular-nums text-faint">
           {filteredItems.length === items.length ? `${items.length} task${items.length === 1 ? '' : 's'}` : `${filteredItems.length} of ${items.length} tasks`}
         </span>
-        <SaveIndicator status={saveStatus} onSaveNow={handleManualSave} />
       </div>
 
       {allTags.length > 0 && (
@@ -995,6 +876,7 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
                               onDragStart={(e) => handleDragStart(e, item.id)}
                               onDragEnd={handleDragEnd}
                               data-task-id={item.id}
+                              data-item-id={item.id}
                               className={`group rounded-lg border bg-surface p-3 shadow-sm transition-colors cursor-grab active:cursor-grabbing ${draggedItemIds.includes(item.id) ? 'opacity-50 grayscale' : 'opacity-100'} ${isHighlighted ? 'border-accent/60 ring-2 ring-accent/30' : isSelected ? 'border-accent/60 ring-2 ring-accent/20' : 'border-border hover:border-border-strong hover:shadow-md'}`}
                             >
                               {/* Card Header */}
@@ -1073,6 +955,27 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
                                          {item.tags.length > 2 && <span className="text-[11px] text-faint">+{item.tags.length - 2}</span>}
                                       </div>
                                    )}
+                                   {item.roadmapItemId && roadmapFile && (
+                                     <button
+                                       type="button"
+                                       onClick={(e) => { e.stopPropagation(); onOpenItem?.(roadmapFile.id, item.roadmapItemId!); }}
+                                       title={roadmapById.has(item.roadmapItemId) ? 'Show on the roadmap' : 'This roadmap item was deleted'}
+                                       className={`flex max-w-[10rem] items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-[11px] hover:border-border-strong ${roadmapById.has(item.roadmapItemId) ? 'text-muted hover:text-content' : 'text-faint line-through'}`}
+                                     >
+                                       <Flag className="h-3 w-3 shrink-0" />
+                                       <span className="truncate">{roadmapById.get(item.roadmapItemId)?.label ?? 'Roadmap'}</span>
+                                     </button>
+                                   )}
+                                   {item.bugId && bugFile && (
+                                     <button
+                                       type="button"
+                                       onClick={(e) => { e.stopPropagation(); onOpenItem?.(bugFile.id, item.bugId!); }}
+                                       title={bugById.has(item.bugId) ? `Fixes bug: ${bugById.get(item.bugId)!.label}` : 'The linked bug was deleted'}
+                                       className={`flex items-center gap-1 rounded border border-border bg-bg px-1.5 py-0.5 text-[11px] hover:border-border-strong ${bugById.has(item.bugId) ? 'text-muted hover:text-content' : 'text-faint line-through'}`}
+                                     >
+                                       <BugIcon className="h-3 w-3" /> Bug
+                                     </button>
+                                   )}
                                    {subTasks.length > 0 && (
                                      <div className="flex items-center gap-1.5 ml-auto">
                                         <ListChecks className="w-3 h-3 text-faint" />
@@ -1142,6 +1045,18 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
                                             className="mt-1 w-full bg-transparent text-xs text-content focus:outline-none"
                                           />
                                       </div>
+                                      {roadmapItems.length > 0 && (
+                                        <div className="bg-bg border border-border rounded p-2">
+                                            <label className="field-label">Roadmap</label>
+                                            <StyledSelect
+                                              value={item.roadmapItemId || ''}
+                                              onChange={(value) => updateItemField(item.id, { roadmapItemId: value || undefined })}
+                                              options={roadmapOptions(item.roadmapItemId)}
+                                              className="mt-1"
+                                              selectClassName="w-full border-border bg-surface"
+                                            />
+                                        </div>
+                                      )}
                                        <div className="bg-bg border border-border rounded p-2">
                                            <label className="field-label">Tags</label>
                                            <TagInputSection
@@ -1209,9 +1124,9 @@ const TodoEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, p
                                             placeholder="Add notes..."
                                             className="w-full bg-bg border border-border rounded p-2 text-xs text-content focus:outline-none focus:border-border-strong min-h-[60px] resize-y"
                                           />
-                                          {item.description && item.description.includes('file://') && (
-                                              <div className="text-xs text-muted bg-bg border border-border rounded p-2 break-words">
-                                                {renderTextWithFileLinks(item.description)}
+                                          {item.description && /\]\(|\[\[|https?:\/\//.test(item.description) && (
+                                              <div className="text-xs text-muted bg-bg border border-border rounded p-2">
+                                                <LinkedText text={item.description} files={projectFiles} onOpenHref={onOpenHref} />
                                               </div>
                                           )}
                                       </div>

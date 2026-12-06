@@ -84,16 +84,17 @@ const wikilinkTargets = (raw: string): Set<string> => {
   return targets;
 };
 
-/** Files whose content links to `targetId` (file:// and task:// links, or [[wikilinks]] by name). */
+/** Files whose content links to `targetId` (file:// and item:// links, or [[wikilinks]] by name). */
 export const findBacklinks = (files: ProjectFile[], targetId: string): ProjectFile[] => {
   const target = files.find(f => f.id === targetId);
   const fileRef = `file://${targetId}`;
-  const taskRef = `task://${targetId}`;
+  const taskRef = `task://${targetId}/`;
+  const itemRef = `item://${targetId}/`;
   const name = target?.name.toLowerCase();
   return files.filter(f => {
     if (f.id === targetId) return false;
     const raw = getRawContent(f);
-    return raw.includes(fileRef) || raw.includes(taskRef) || (name !== undefined && wikilinkTargets(raw).has(name));
+    return raw.includes(fileRef) || raw.includes(itemRef) || raw.includes(taskRef) || (name !== undefined && wikilinkTargets(raw).has(name));
   });
 };
 
@@ -103,7 +104,7 @@ export const findOutgoingLinks = (file: ProjectFile, files: ProjectFile[]): Proj
   if (!raw.includes('://') && !raw.includes('[[')) return [];
   const names = wikilinkTargets(raw);
   return files.filter(f => f.id !== file.id && (
-    raw.includes(`file://${f.id}`) || raw.includes(`task://${f.id}`) || names.has(f.name.toLowerCase())
+    raw.includes(`file://${f.id}`) || raw.includes(`item://${f.id}/`) || raw.includes(`task://${f.id}/`) || names.has(f.name.toLowerCase())
   ));
 };
 
@@ -146,6 +147,8 @@ export interface SearchMatch {
   before: string;
   match: string;
   after: string;
+  /** Offset of the match in the searched text. */
+  at: number;
 }
 
 /** Case-insensitive substring matches with short context snippets. */
@@ -167,6 +170,7 @@ export const searchText = (text: string, query: string, limit = 3): { count: num
         before: (start > 0 ? '…' : '') + text.slice(start, at).replace(/\s+/g, ' ').trimStart(),
         match: text.slice(at, at + q.length),
         after: text.slice(at + q.length, end).replace(/\s+/g, ' ') + (end < text.length ? '…' : ''),
+        at,
       });
     }
     from = at + q.length;

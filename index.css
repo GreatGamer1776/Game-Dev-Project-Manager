@@ -713,3 +713,14 @@
 .canvas-editor .doc-md { font-size: 14px !important; }
 .md-editor .cm-md-math { cursor: text; }
 .md-editor .cm-md-math.is-display { display: inline-block; width: 100%; text-align: center; padding: 0.35em 0; }
+
+/* An item reached through a link, search result, or outline pulses once. */
+@keyframes item-flash {
+  0%, 35% { outline-color: rgb(var(--color-accent)); background-color: rgb(var(--color-accent) / 0.12); }
+  100% { outline-color: rgb(var(--color-accent) / 0); }
+}
+.item-flash {
+  outline: 2px solid rgb(var(--color-accent) / 0);
+  outline-offset: 2px;
+  animation: item-flash 2s ease-out;
+}

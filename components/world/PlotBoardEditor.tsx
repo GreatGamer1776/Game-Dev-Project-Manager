@@ -8,6 +8,7 @@ import {
   applyStructure, beatsByAct, parsePlot, plotToMarkdown,
 } from '../../utils/plotModel';
 import { useEditorDocument } from '../../hooks/useEditorDocument';
+import { useItemNavigation, revealItemElement } from '../../hooks/useItemNavigation';
 import { uid } from '../../utils/id';
 import { confirmDialog, promptDialog, toast } from '../../stores/useUiStore';
 import { showMenu } from '../../stores/useMenuStore';
@@ -15,7 +16,8 @@ import type { MenuEntry } from '../../stores/useMenuStore';
 import MarkdownView from '../markdown/MarkdownView';
 import EntryPicker from './EntryPicker';
 import { ToolbarButton, ToolbarDivider, ViewToggle, colorName, insertAtCursor } from './shared';
-import { Button, Field, Input, Modal, SaveIndicator, Select, Textarea, cn } from '../ui';
+import { Button, Field, Input, Modal, Select, Textarea, cn } from '../ui';
+import { useEditorCommands, COMMON_EDITOR_SHORTCUTS } from '../../stores/useEditorCommandStore';
 
 const COL_W = 232;
 const LINE_W = 168;
@@ -33,10 +35,17 @@ const rename = async (title: string, current: string, label = 'Name') => {
 };
 
 /** Plot board: story beats as columns, plot lines as rows, scene cards in the cells. */
-const PlotBoardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], activeFileId, onOpenHref, assets }) => {
-  const doc = useEditorDocument<PlotData>(() => parsePlot(initialContent), onSave);
+const PlotBoardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileName, projectFiles = [], activeFileId, onOpenHref, assets, instanceId, isActive, navigationTarget, onNavigationHandled }) => {
+  const doc = useEditorDocument<PlotData>(() => parsePlot(initialContent), onSave, {
+    content: initialContent, parse: parsePlot, instanceId, isActive,
+  });
   const { data, update } = doc;
   const [editing, setEditing] = useState<{ card: PlotCard; isNew: boolean } | null>(null);
+
+  // A followed link, search result, or outline click: highlight the scene.
+  useItemNavigation(navigationTarget, activeFileId, onNavigationHandled, target => {
+    if (target.itemId) revealItemElement(instanceId, target.itemId);
+  });
 
   const newCard = (beatId: string, lineId: string) =>
     setEditing({ isNew: true, card: { id: uid(), beatId, lineId, title: '', summary: '', status: 'idea' } });
@@ -92,6 +101,18 @@ const PlotBoardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNa
     );
   }
 
+  // The command palette and help dialog show these while this tab is active.
+  useEditorCommands(instanceId, 'Plot board', [
+    { id: 'plot:add-beat', label: 'Add beat', icon: Plus, run: () => addBeat() },
+    { id: 'plot:add-line', label: 'Add plot line', icon: Plus, run: () => addLine() },
+    { id: 'plot:add-act', label: 'Add act', icon: Plus, run: () => addAct() },
+    { id: 'plot:undo', label: 'Undo', hotkey: 'Ctrl Z', icon: Undo2, run: () => doc.undo() },
+    { id: 'plot:redo', label: 'Redo', hotkey: 'Ctrl Y', icon: Redo2, run: () => doc.redo() },
+  ], [
+    { keys: 'Drag', desc: 'Move scenes between cells, or reorder beats and plot lines' },
+    ...COMMON_EDITOR_SHORTCUTS,
+  ]);
+
   return (
     <div className="flex h-full flex-col bg-bg">
       <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-border/70 px-2 [scrollbar-width:none]">
@@ -112,9 +133,6 @@ const PlotBoardEditor: React.FC<EditorProps> = ({ initialContent, onSave, fileNa
         <ToolbarButton icon={Undo2} title="Undo (Ctrl+Z)" onClick={doc.undo} disabled={!doc.canUndo} />
         <ToolbarButton icon={Redo2} title="Redo (Ctrl+Y)" onClick={doc.redo} disabled={!doc.canRedo} />
         <ToolbarButton icon={Copy} title="Copy the outline as markdown" onClick={copyMarkdown} />
-        <div className="ml-auto pl-2">
-          <SaveIndicator status={doc.saveStatus} onSaveNow={doc.flushSave} />
-        </div>
       </div>
 
       <div className="min-h-0 flex-1">
@@ -496,6 +514,7 @@ const CardTile: React.FC<{
   return (
     <button
       type="button"
+      data-item-id={card.id}
       draggable
       onDragStart={e => { e.stopPropagation(); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', card.title); onDragStart(); }}
       onDragOver={onDragOver}
@@ -559,7 +578,7 @@ const Outline: React.FC<{
                       {cards.map(card => {
                         const line = lineById.get(card.lineId);
                         return (
-                          <li key={card.id}>
+                          <li key={card.id} data-item-id={card.id}>
                             <div
                               role="button"
                               tabIndex={0}

@@ -3,26 +3,61 @@ import { ChevronRight, Search, X } from 'lucide-react';
 import { ProjectFile } from '../../types';
 import { getFileTypeMeta } from '../fileTypes';
 import { getFileText, searchText, SearchMatch } from '../../utils/fileText';
+import { getFileItems, itemNounFor } from '../../utils/fileItems';
 import { cn } from '../ui';
 
 interface SearchPanelProps {
   files: ProjectFile[];
-  onOpenFile: (fileId: string) => void;
+  onOpenFile: (fileId: string, newTab?: boolean) => void;
+  /** Open a structured file at one item (task, bug, row...). */
+  onOpenItem?: (fileId: string, itemId: string, newTab?: boolean) => void;
+  /** Open a document at a 0-based line, selecting `text` there. */
+  onOpenLine?: (fileId: string, line: number, text: string, newTab?: boolean) => void;
   /** Bumped by the "search in all files" command to refocus the field. */
   focusSignal: number;
   /** Fill the box with a query (e.g. a clicked #tag). */
   queryRequest?: { query: string; nonce: number } | null;
 }
 
+interface ResultMatch extends SearchMatch {
+  /** Set for a match inside one item of a structured file. */
+  itemId?: string;
+  itemLabel?: string;
+  /** Set for a match in a document: its 0-based line. */
+  line?: number;
+}
+
 interface FileResult {
   file: ProjectFile;
   count: number;
   nameMatch: boolean;
-  matches: SearchMatch[];
+  matches: ResultMatch[];
 }
 
+const ITEM_MATCH_LIMIT = 5;
+
+/** Matches for one file, pointing at the item or line they are in where there is one. */
+const matchFile = (file: ProjectFile, text: string, query: string): { count: number; matches: ResultMatch[] } => {
+  const { count, matches } = searchText(text, query);
+  if (count === 0) return { count, matches };
+  if (file.type === 'doc') {
+    return { count, matches: matches.map(m => ({ ...m, line: text.slice(0, m.at).split('\n').length - 1 })) };
+  }
+  const items = getFileItems(file);
+  if (items.length === 0) return { count, matches };
+  const itemMatches: ResultMatch[] = [];
+  for (const item of items) {
+    const hit = searchText(item.text, query, 1).matches[0];
+    if (!hit) continue;
+    itemMatches.push({ ...hit, itemId: item.id, itemLabel: item.label });
+    if (itemMatches.length >= ITEM_MATCH_LIMIT) break;
+  }
+  // A match outside any item (a lane name, a column header...) just opens the file.
+  return { count, matches: itemMatches.length ? itemMatches : matches };
+};
+
 /** Obsidian-style full-text search across every file in the project. */
-const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, focusSignal, queryRequest }) => {
+const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, onOpenItem, onOpenLine, focusSignal, queryRequest }) => {
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const deferredQuery = useDeferredValue(query.trim());
@@ -45,7 +80,7 @@ const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, focusSigna
     const q = deferredQuery.toLowerCase();
     return corpus
       .map(({ file, text }) => {
-        const { count, matches } = searchText(text, deferredQuery);
+        const { count, matches } = matchFile(file, text, deferredQuery);
         const nameMatch = file.name.toLowerCase().includes(q);
         return { file, count, nameMatch, matches };
       })
@@ -54,6 +89,13 @@ const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, focusSigna
   }, [corpus, deferredQuery]);
 
   const total = results.reduce((sum, r) => sum + r.count, 0);
+
+  const openMatch = (file: ProjectFile, m: ResultMatch, e: React.MouseEvent) => {
+    const newTab = e.ctrlKey || e.metaKey;
+    if (m.itemId && onOpenItem) onOpenItem(file.id, m.itemId, newTab);
+    else if (m.line !== undefined && onOpenLine) onOpenLine(file.id, m.line, m.match, newTab);
+    else onOpenFile(file.id, newTab);
+  };
 
   const toggle = (id: string) =>
     setCollapsed(prev => {
@@ -106,7 +148,7 @@ const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, focusSigna
           const open = !collapsed.has(file.id);
           return (
             <div key={file.id} className="mb-0.5">
-              <div className="nav-row group cursor-pointer pl-1 pr-2" onClick={() => onOpenFile(file.id)}>
+              <div className="nav-row group cursor-pointer pl-1 pr-2" onClick={e => onOpenFile(file.id, e.ctrlKey || e.metaKey)}>
                 <button
                   type="button"
                   aria-label={open ? 'Collapse matches' : 'Expand matches'}
@@ -125,9 +167,11 @@ const SearchPanel: React.FC<SearchPanelProps> = ({ files, onOpenFile, focusSigna
                     <button
                       key={i}
                       type="button"
-                      onClick={() => onOpenFile(file.id)}
+                      onClick={e => openMatch(file, m, e)}
+                      title={m.itemId ? `Open this ${itemNounFor(file.type)}` : m.line !== undefined ? `Go to line ${m.line + 1}` : undefined}
                       className="block w-full rounded-md px-2 py-1 text-left text-xs leading-relaxed text-muted hover:bg-surface-hover"
                     >
+                      {m.itemLabel && <span className="block truncate text-content">{m.itemLabel}</span>}
                       <span className="line-clamp-2 break-words">
                         {m.before}
                         <mark className="rounded-sm bg-warning/30 px-px text-content">{m.match}</mark>
